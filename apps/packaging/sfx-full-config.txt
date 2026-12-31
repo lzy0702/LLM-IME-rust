@@ -1,0 +1,12 @@
+;!@Install@!UTF-8!
+Title="LLM IME 0.9.2 x64"
+BeginPrompt="Extract and install LLM IME 0.9.2? The default install is per-user (no administrator required); choose the all-users scope inside the installer to install for everyone (Windows then requests administrator approval)."
+ExtractTitle="Extracting LLM IME"
+ExtractDialogText="Preparing the installer..."
+; The stock 7-Zip SFX config has no conditional RunProgram, so the pwsh ->
+; powershell.exe preference is expressed as one cmd.exe line: `where pwsh.exe`
+; selects PowerShell 7 when installed, otherwise Windows PowerShell (always
+; present). if/else branches exactly once, so a failed install is never re-run
+; under the other shell.
+RunProgram="cmd.exe /d /c where pwsh.exe >nul 2>nul & if errorlevel 1 (powershell.exe -NoProfile -ExecutionPolicy Bypass -File install-sfx.ps1) else (pwsh.exe -NoProfile -ExecutionPolicy Bypass -File install-sfx.ps1)"
+;!@InstallEnd@!

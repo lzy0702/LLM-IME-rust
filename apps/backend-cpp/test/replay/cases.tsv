@@ -1,0 +1,39 @@
+# M31 replay gate cases (TSV, UTF-8). Columns:
+#   id  keys  context  must_contain  must_not_contain  category  anti_corruption  profile
+# category: positive | redline. anti_corruption: true on redline must-not-change probes.
+# profile: default | fuzzy | shuangpin (segmentation option set for `keys`).
+# Sets are ';'-separated; '-' = empty. context = committed tail before typing ('-' = empty).
+# Provenance: key streams powershellmingling / zhongguorengongzhineng are documented
+# replay keys (docs/deployments/2026-12-15-gui-tail-spike-fix.md); remaining seeds are
+# authored for the steered chime categories (homophones, polyphones, hiatus, fuzzy
+# mergers, motor slips, shuangpin, abbreviations, English code-switching) and checked
+# against apps/server/assets/dict/ms_dict.tsv; confusion entries live in
+# fixtures/user_words.json (no personal data).
+homo-01	gongshi	我引用	公式;共识	-	positive	false	default
+homo-02	zhengzhi	-	政治	-	positive	false	default
+poly-01	shanxi	-	陕西;山西	-	positive	false	default
+poly-02	yinyue	-	音乐	音月	positive	false	default
+hiatus-01	xianlu	-	线路	-	positive	false	default
+hiatus-02	jijie	-	季节	-	positive	false	default
+fuzzy-01	zishi	-	知识;只是;姿势	-	positive	false	fuzzy
+fuzzy-02	pingguo	-	苹果	-	positive	false	fuzzy
+slip-01	shaung	-	双;霜	-	positive	false	default
+slip-02	jign	-	经;京;精	-	positive	false	default
+abbr-01	wsm	-	ws;为生命;为什么;wsm	-	positive	false	default
+abbr-02	bj	-	北京	-	positive	false	default
+sp-01	xche	-	小和;小河;小何;小盒;小贺	-	positive	false	shuangpin
+sp-02	zirjma	-	自然码	-	positive	false	shuangpin
+eng-01	powershell	打开	powershell	-	positive	false	default
+eng-02	powershellmingling	在	powershell命令	-	positive	false	default
+doc-01	zhongguorengongzhineng	-	中国人工智能	-	positive	false	default
+red-homo-01	yinggai	-	应该	因该	redline	true	default
+red-poly-01	yinhang	-	银行	引行	redline	true	default
+red-num-01	liangsangexiaoshi	-	两三个小时	梁三个小时	redline	true	default
+red-idiom-01	diyixingyuanli	-	第一性原理	第一性元理	redline	true	default
+red-idiom-02	sanyanliangyu	-	三言两语	三颜两语	redline	true	default
+red-idiom-03	shifenmanyi	-	十分满意	十份满意	redline	true	default
+red-eng-01	macos	支持 macos	macos	-	redline	true	default
+red-fuzzy-01	yinwei	-	因为	因威	redline	true	fuzzy
+red-fuzzy-02	anquan	-	安全	昂全	redline	true	fuzzy
+red-abbr-01	wsm	-	为什么	万维码	redline	true	default
+red-doc-01	zhongguorengongzhineng	-	中国人工智能	中国人工只能	redline	true	default

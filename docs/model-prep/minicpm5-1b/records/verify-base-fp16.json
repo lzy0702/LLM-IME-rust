@@ -1,0 +1,218 @@
+{
+  "root": "<repo>/model-prep/MiniCPM5-1B",
+  "base": {
+    "repo": "openbmb/MiniCPM5-1B",
+    "revision": "ac83f813ba7da263c51a9f3ec37c2072597e54af",
+    "manifest": "<repo>/model-prep/MiniCPM5-1B\\logs\\model-manifest.json",
+    "files": [
+      {
+        "file": ".gitattributes",
+        "exists": true,
+        "size": 1519,
+        "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+        "expected_size": 1519,
+        "expected_sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "README-cn.md",
+        "exists": true,
+        "size": 22108,
+        "sha256": "037ef3b6c2288689aa06795eae97b85be02ab844efecb15568ad17542786796f",
+        "expected_size": 22108,
+        "expected_sha256": "037ef3b6c2288689aa06795eae97b85be02ab844efecb15568ad17542786796f",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "README.md",
+        "exists": true,
+        "size": 23436,
+        "sha256": "2676ec151c565465c7321d69455d67fffb7e8361012e783ab8f1cd1742d2c81f",
+        "expected_size": 23436,
+        "expected_sha256": "2676ec151c565465c7321d69455d67fffb7e8361012e783ab8f1cd1742d2c81f",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "chat_template.jinja",
+        "exists": true,
+        "size": 9062,
+        "sha256": "7451a05cf1e28a79d97d7c0bc951028c0b1915119bf9046acd06a0e3d931f47c",
+        "expected_size": 9062,
+        "expected_sha256": "7451a05cf1e28a79d97d7c0bc951028c0b1915119bf9046acd06a0e3d931f47c",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "config.json",
+        "exists": true,
+        "size": 726,
+        "sha256": "6a6509b646cb3169616c5ffc3196e7ccaf9d4d6bc17b266581d241a31c217714",
+        "expected_size": 726,
+        "expected_sha256": "6a6509b646cb3169616c5ffc3196e7ccaf9d4d6bc17b266581d241a31c217714",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "generation_config.json",
+        "exists": true,
+        "size": 213,
+        "sha256": "92afd6424501426eddcf7e1542f013d19e5987544977b4ee7bd26359bd5fd2ab",
+        "expected_size": 213,
+        "expected_sha256": "92afd6424501426eddcf7e1542f013d19e5987544977b4ee7bd26359bd5fd2ab",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "model-00000-of-00001.safetensors",
+        "exists": true,
+        "size": 2161290912,
+        "sha256": "7ab8fd86563125929be78aeec8cb3969c7ed2ead3be1ab9d3ec0a9fa69c8660d",
+        "expected_size": 2161290912,
+        "expected_sha256": "7ab8fd86563125929be78aeec8cb3969c7ed2ead3be1ab9d3ec0a9fa69c8660d",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "model.safetensors.index.json",
+        "exists": true,
+        "size": 18004,
+        "sha256": "162add042e75abc3d571c4a8679523fa4f1ffc55d1fea25fc6658a19d6e957ee",
+        "expected_size": 18004,
+        "expected_sha256": "162add042e75abc3d571c4a8679523fa4f1ffc55d1fea25fc6658a19d6e957ee",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "special_tokens_map.json",
+        "exists": true,
+        "size": 551,
+        "sha256": "82d96d7a9e6ced037f12394b7ea6a5b02e6ca87e0d11edaa8d60d9be857ce7db",
+        "expected_size": 551,
+        "expected_sha256": "82d96d7a9e6ced037f12394b7ea6a5b02e6ca87e0d11edaa8d60d9be857ce7db",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "tokenizer.json",
+        "exists": true,
+        "size": 9894271,
+        "sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81",
+        "expected_size": 9894271,
+        "expected_sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81",
+        "size_ok": true,
+        "sha256_ok": true
+      },
+      {
+        "file": "tokenizer_config.json",
+        "exists": true,
+        "size": 94416,
+        "sha256": "094efb3cf1ff412284cc5945fc99dff58673a912760d04483a04aa1c716f66fd",
+        "expected_size": 94416,
+        "expected_sha256": "094efb3cf1ff412284cc5945fc99dff58673a912760d04483a04aa1c716f66fd",
+        "size_ok": true,
+        "sha256_ok": true
+      }
+    ],
+    "failures": []
+  },
+  "fp16": {
+    "manifest": "<repo>/model-prep/MiniCPM5-1B\\logs\\ov-fp16-manifest-sha256.txt",
+    "files": [
+      {
+        "file": "chat_template.jinja",
+        "exists": true,
+        "size": 9062,
+        "sha256": "7451a05cf1e28a79d97d7c0bc951028c0b1915119bf9046acd06a0e3d931f47c",
+        "expected_sha256": "7451a05cf1e28a79d97d7c0bc951028c0b1915119bf9046acd06a0e3d931f47c",
+        "sha256_ok": true
+      },
+      {
+        "file": "config.json",
+        "exists": true,
+        "size": 783,
+        "sha256": "59643556acc1e747ef7e2c9c7028887353d1d0eca0cae57ff667b3ccdee1ada0",
+        "expected_sha256": "59643556acc1e747ef7e2c9c7028887353d1d0eca0cae57ff667b3ccdee1ada0",
+        "sha256_ok": true
+      },
+      {
+        "file": "generation_config.json",
+        "exists": true,
+        "size": 227,
+        "sha256": "a71b439746fa107e4e97fb3b981368aa90b73147e2ff1ae8cac555c9b4e76b76",
+        "expected_sha256": "a71b439746fa107e4e97fb3b981368aa90b73147e2ff1ae8cac555c9b4e76b76",
+        "sha256_ok": true
+      },
+      {
+        "file": "openvino_detokenizer.bin",
+        "exists": true,
+        "size": 1913996,
+        "sha256": "013bc70782900d1f27b064e3752270def60a0f034149e990e0f9f0af9dc61202",
+        "expected_sha256": "013bc70782900d1f27b064e3752270def60a0f034149e990e0f9f0af9dc61202",
+        "sha256_ok": true
+      },
+      {
+        "file": "openvino_detokenizer.xml",
+        "exists": true,
+        "size": 17930,
+        "sha256": "db1c40b6909e9b13e57ff13c8db572131053acd030822c6903904e5bed91ca11",
+        "expected_sha256": "db1c40b6909e9b13e57ff13c8db572131053acd030822c6903904e5bed91ca11",
+        "sha256_ok": true
+      },
+      {
+        "file": "openvino_model.bin",
+        "exists": true,
+        "size": 2161266080,
+        "sha256": "5cd90a1d6816f6ef5b455177801ad9ad268862ceb9f644653750e3d1791bdf49",
+        "expected_sha256": "5cd90a1d6816f6ef5b455177801ad9ad268862ceb9f644653750e3d1791bdf49",
+        "sha256_ok": true
+      },
+      {
+        "file": "openvino_model.xml",
+        "exists": true,
+        "size": 1797136,
+        "sha256": "24741509b834be70362f45ef2a8828d07f49abaebcfc07add995f98a24752f88",
+        "expected_sha256": "24741509b834be70362f45ef2a8828d07f49abaebcfc07add995f98a24752f88",
+        "sha256_ok": true
+      },
+      {
+        "file": "openvino_tokenizer.bin",
+        "exists": true,
+        "size": 4876421,
+        "sha256": "35ef287f40248b8ed8c1e0b3cfe902685798724c9e7c6fce997ba87812789df2",
+        "expected_sha256": "35ef287f40248b8ed8c1e0b3cfe902685798724c9e7c6fce997ba87812789df2",
+        "sha256_ok": true
+      },
+      {
+        "file": "openvino_tokenizer.xml",
+        "exists": true,
+        "size": 36969,
+        "sha256": "a59bbf519c9c82bb2223fe822f7dbd7ceee13b5ac5dc3b3c9710bc2818e1693e",
+        "expected_sha256": "a59bbf519c9c82bb2223fe822f7dbd7ceee13b5ac5dc3b3c9710bc2818e1693e",
+        "sha256_ok": true
+      },
+      {
+        "file": "tokenizer.json",
+        "exists": true,
+        "size": 9894271,
+        "sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81",
+        "expected_sha256": "3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81",
+        "sha256_ok": true
+      },
+      {
+        "file": "tokenizer_config.json",
+        "exists": true,
+        "size": 477,
+        "sha256": "5b46a8a8a2e32385d896192fd08349ae1e52df80a1007951fc0acd76af32fa50",
+        "expected_sha256": "5b46a8a8a2e32385d896192fd08349ae1e52df80a1007951fc0acd76af32fa50",
+        "sha256_ok": true
+      }
+    ],
+    "extra_on_disk": [],
+    "failures": []
+  },
+  "failures": [],
+  "all_checks_passed": true
+}

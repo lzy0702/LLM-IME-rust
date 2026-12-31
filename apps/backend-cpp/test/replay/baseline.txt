@@ -1,0 +1,15 @@
+# M31 replay-gate baseline (KEY=VALUE, '#' comments).
+# Gate: exit non-zero when dict-level Acc@1 falls below acc1 or redline_fires
+# rises above redline_fires; model-level fires gate the same way when the model runs.
+recorded_at=2026-12-18 01:34:39 (UTC+8)
+recorded_from=main
+positive=17
+acc1=17
+hit5=17
+redline_cases=11
+redline_fires=0
+model=run
+model_acc1=16
+model_hit5=17
+model_redline_cases=11
+model_redline_fires=0

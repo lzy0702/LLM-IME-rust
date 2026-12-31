@@ -1,0 +1,37 @@
+--- a/tools/quantize/quantize.cpp
++++ b/tools/quantize/quantize.cpp
+@@ -570,20 +570,20 @@
+ 
+ static const char * get_ftype(const float bpw) {
+     const std::map<float, const char *> quant_bpw = {
+-        {1.5625, "IQ1_S"},
+-        {1.7500, "IQ1_M"},
+-        {2.0625, "IQ2_XXS"},
+-        {2.3125, "IQ2_XS"},
+-        {2.5625, "IQ2_S"},
+-        {2.6250, "Q2_K"},
+-        {3.0625, "IQ3_XXS"},
+-        {3.4375, "Q3_K"},
+-        {4.2500, "IQ4_XS"},
+-        {4.5000, "Q4_K"},
+-        {5.5000, "Q5_K"},
+-        {6.5625, "Q6_K"},
+-        {8.5000, "Q8_0"},
+-        {16.0000, "F16"}
++        {1.5625f, "IQ1_S"},
++        {1.7500f, "IQ1_M"},
++        {2.0625f, "IQ2_XXS"},
++        {2.3125f, "IQ2_XS"},
++        {2.5625f, "IQ2_S"},
++        {2.6250f, "Q2_K"},
++        {3.0625f, "IQ3_XXS"},
++        {3.4375f, "Q3_K"},
++        {4.2500f, "IQ4_XS"},
++        {4.5000f, "Q4_K"},
++        {5.5000f, "Q5_K"},
++        {6.5625f, "Q6_K"},
++        {8.5000f, "Q8_0"},
++        {16.0000f, "F16"}
+     };
+ 
+     return quant_bpw.lower_bound(bpw)->second;

@@ -1,0 +1,69 @@
+# Dependencies
+node_modules
+.pnp
+.pnp.js
+
+# Local env files
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Testing
+coverage
+
+# Turbo
+.turbo
+
+# Vercel
+.vercel
+
+# Build Outputs
+dist
+release/
+
+# Local toolchains / vendored sources (llama.cpp sources, OpenVINO, vcpkg)
+.tools/
+apps/backend-cpp/build/
+apps/backend-cpp/build-*/
+apps/ime/build/
+apps/ime/build-*/
+apps/ime/out/
+apps/ime/dist/
+
+# Debug
+npm-debug.log*
+
+# Misc
+.DS_Store
+*.pem
+
+# Runtime data (port discovery, dynamic user words) when stored inside the repo
+.local/
+user-words.json
+*.tmp
+
+# Local agent/tool session data
+.claude/
+.tower/
+
+# Microsoft-derived dictionary artifacts (regenerate locally; see README 静态词库（微软拼音）)
+/apps/server/assets/dict/ms_dict.tsv
+/apps/server/assets/dict/ms_words.txt
+/apps/server/assets/dict/ms_lex_words.txt
+
+# Tower coordinator session data and model caches
+/agents/
+/attachments/
+/llm-ime-0.8.0-x64-full/
+/logs/
+/manifest.json
+/media/
+/media-originals/
+/model-prep/
+/notify/
+/state.json
+/kimi-session-*.zip
+/tower-root/
+__pycache__/

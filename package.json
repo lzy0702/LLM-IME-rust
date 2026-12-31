@@ -1,0 +1,33 @@
+{
+  "name": "llm-ime",
+  "version": "0.0.1",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "build": "turbo build",
+    "dev": "turbo dev",
+    "lint": "turbo lint",
+    "format": "turbo format",
+    "model:download": "node scripts/download-model.mjs",
+    "ime:build": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/ime/scripts/build.ps1",
+    "typecheck": "turbo typecheck",
+    "web:dev": "pnpm --filter web dev",
+    "web:build": "pnpm --filter web build",
+    "backend:build": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/backend-cpp/build.ps1 -Variant all",
+    "backend:start": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/backend-cpp/start.ps1"
+  },
+  "devDependencies": {
+    "prettier": "^3.8.1",
+    "prettier-plugin-tailwindcss": "^0.7.2",
+    "turbo": "^2.8.17",
+    "typescript": "5.9.3"
+  },
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=20"
+  },
+  "author": {
+    "name": "曦远 (DealiAxy)",
+    "url": "https://github.com/Deali-Axy"
+  }
+}

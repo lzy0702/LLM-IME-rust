@@ -1,0 +1,8 @@
+;!@Install@!UTF-8!
+Title="LLM IME 0.8.0 x64 CUDA add-on"
+BeginPrompt="Extract the CUDA add-on? Select the parent directory of llm-ime-0.8.0-x64-full and allow overwriting."
+ExtractTitle="Extracting LLM IME CUDA add-on"
+ExtractDialogText="Extracting the CUDA native packages..."
+ExtractPathTitle="CUDA add-on destination"
+ExtractPathText="Select the parent directory of the base package."
+;!@InstallEnd@!

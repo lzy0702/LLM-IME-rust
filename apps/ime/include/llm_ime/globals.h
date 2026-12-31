@@ -1,0 +1,45 @@
+#pragma once
+
+#include <guiddef.h>
+#include <Windows.h>
+
+namespace llm_ime {
+
+inline constexpr GUID kTextServiceClsid = {
+    0xedf887c0, 0x5e00, 0x44de,
+    {0x84, 0x2d, 0xee, 0xc0, 0x5c, 0x52, 0x3e, 0xff}};
+
+inline constexpr GUID kProfileGuid = {
+    0x98e6b856, 0xf293, 0x4385,
+    {0xb1, 0x19, 0x27, 0x6a, 0x03, 0xf4, 0x8c, 0x07}};
+
+inline constexpr GUID kFunctionProviderGuid = {
+    0x0ae6342e, 0xc59f, 0x4faa,
+    {0xa5, 0x37, 0xa8, 0x39, 0x25, 0xe3, 0xa8, 0xef}};
+
+inline constexpr GUID kDisplayAttributeGuid = {
+    0x64bb54d2, 0x3a95, 0x4f5f,
+    {0x91, 0xbc, 0x71, 0x49, 0x23, 0x2d, 0xbe, 0x46}};
+
+inline constexpr GUID kCandidateUIElementGuid = {
+    0x7de31c95, 0x62a1, 0x4a17,
+    {0x8f, 0x6a, 0x91, 0x20, 0x4b, 0x7d, 0x33, 0xc2}};
+
+inline constexpr GUID kImeModePreservedKeyGuid = {
+    0x8f267c94, 0x62d7, 0x4a11,
+    {0x9f, 0x03, 0x17, 0x86, 0x33, 0x2a, 0xbc, 0x5d}};
+
+inline constexpr ULONG kProfileDisplayNameResourceId = 101;
+inline constexpr ULONG kProfileIconIndex = 0;
+inline constexpr wchar_t kTextServiceDescription[] = L"LLM IME";
+inline constexpr wchar_t kProfileTip[] =
+    L"0804:{EDF887C0-5E00-44DE-842D-EEC05C523EFF}"
+    L"{98E6B856-F293-4385-B119-276A03F48C07}";
+
+extern HMODULE g_module;
+extern LONG g_module_refs;
+
+void ModuleAddRef();
+void ModuleRelease();
+
+}  // namespace llm_ime

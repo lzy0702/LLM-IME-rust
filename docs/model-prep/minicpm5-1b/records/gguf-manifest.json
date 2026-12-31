@@ -1,0 +1,27 @@
+{
+  "repo": "openbmb/MiniCPM5-1B-GGUF",
+  "revision": "5385560dd3e232bcc3577fd9442c332cad2facbd",
+  "files": [
+    {
+      "file": "MiniCPM5-1B-Q4_K_M.gguf",
+      "size": 688065920,
+      "sha256": "81b64d05a23b17b34c475f42b3e72fbde62d4b92cc34541f7a8031d0752deafa",
+      "expected_size": 688065920,
+      "size_ok": true,
+      "expected_sha256_source": "mission pin",
+      "expected_sha256": "81b64d05a23b17b34c475f42b3e72fbde62d4b92cc34541f7a8031d0752deafa",
+      "sha256_ok": true
+    },
+    {
+      "file": "MiniCPM5-1B-Q8_0.gguf",
+      "size": 1153529216,
+      "sha256": "0dc7638539067268774c275a14a6ec9c7e01f7eeb2cff606c8590361fa527e4c",
+      "expected_size": 1153529216,
+      "size_ok": true,
+      "expected_sha256_source": "LFS pointer oid @ 5385560dd3e232bcc3577fd9442c332cad2facbd",
+      "expected_sha256": "0dc7638539067268774c275a14a6ec9c7e01f7eeb2cff606c8590361fa527e4c",
+      "sha256_ok": true
+    }
+  ],
+  "failures": []
+}
