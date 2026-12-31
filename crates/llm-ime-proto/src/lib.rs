@@ -5,6 +5,7 @@ pub mod env_file;
 #[cfg(feature = "legacy-cpp-wire")]
 pub mod legacy;
 pub mod lim2;
+pub mod model_catalog;
 pub mod settings;
 pub mod utf16;
 
@@ -19,8 +20,14 @@ pub use lim2::{
     RpcErrorCode, ServerFrame, ServerPush, ServerResp, WireCandidate, decode_lim2_header,
     decode_lim2_payload, encode_lim2_frame,
 };
+pub use model_catalog::{
+    DEFAULT_FALLBACK_MODEL_ID, ModelCatalog, ModelCatalogEntry, NextModelResolution,
+    NextModelSource, resolve_next_model, scan_model_catalog,
+};
 pub use settings::{
-    CharsetMode, FrontendSettings, FrontendSettingsPatch, PageKeySettings, PunctStyle,
+    BackendSettings, BackendSettingsPatch, CharsetMode, DevicePreference, FrontendSettings,
+    FrontendSettingsPatch, PageKeySettings, PageKeySettingsPatch, PunctStyle,
+    normalize_device_preference,
 };
 pub use utf16::{utf8_to_wide_strict, wide_to_utf8_strict};
 
@@ -44,4 +51,6 @@ pub enum ProtoError {
     Postcard(String),
     #[error("legacy wire error: {0}")]
     LegacyWire(String),
+    #[error("I/O error: {0}")]
+    Io(String),
 }

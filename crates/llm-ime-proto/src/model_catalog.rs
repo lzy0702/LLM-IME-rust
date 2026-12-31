@@ -1,0 +1,244 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::read_env_file_value;
+
+pub const DEFAULT_FALLBACK_MODEL_ID: &str = "MNN-Pocket-0.3B-Instruct-Q4_1.gguf";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+    pub dir: String,
+    pub error: String,
+    pub entries: Vec<ModelCatalogEntry>,
+    pub default_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NextModelSource {
+    SessionEnv,
+    PackageEnv,
+    ModelDefault,
+    None,
+}
+
+impl NextModelSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionEnv => "session-env",
+            Self::PackageEnv => "package-env",
+            Self::ModelDefault => "model-default",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextModelResolution {
+    pub path: String,
+    pub source: NextModelSource,
+}
+
+fn has_path_chars(id: &str) -> bool {
+    id.contains('/') || id.contains('\\') || id.contains(':')
+}
+
+fn is_safe_leaf_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !has_path_chars(name)
+}
+
+fn normalize_path_key(raw: &str) -> String {
+    // Normalize separators so Windows-style paths compare consistently on Linux too.
+    let unified = raw.replace('\\', "/");
+    let mut parts: Vec<String> = Vec::new();
+    let is_abs = unified.starts_with('/');
+    for comp in Path::new(&unified).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(last) if last != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().to_ascii_lowercase()),
+            Component::RootDir => {}
+            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn same_path_no_case(a: &Path, b: &Path) -> bool {
+    normalize_path_key(&a.to_string_lossy()) == normalize_path_key(&b.to_string_lossy())
+}
+
+impl ModelCatalog {
+    pub fn is_model_id(&self, id: &str) -> bool {
+        if !is_safe_leaf_name(id) {
+            return false;
+        }
+        self.entries.iter().any(|entry| entry.id == id)
+    }
+
+    pub fn catalog_id_for_path(&self, path: &str) -> Option<String> {
+        if path.is_empty() || self.dir.is_empty() {
+            return None;
+        }
+        let target = Path::new(path);
+        let base = Path::new(&self.dir);
+        for entry in &self.entries {
+            let candidate: PathBuf = base.join(&entry.id);
+            if same_path_no_case(target, &candidate) {
+                return Some(entry.id.clone());
+            }
+        }
+        None
+    }
+}
+
+pub fn scan_model_catalog(model_dir: Option<&Path>, default_file: Option<&Path>) -> ModelCatalog {
+    let mut catalog = ModelCatalog::default();
+    let Some(dir) = model_dir else {
+        catalog.error =
+            "未解析到模型目录（设置 LLM_IME_MODEL_DIR，或确认 backend\\model 与后端可执行文件同包）"
+                .to_string();
+        return catalog;
+    };
+    let dir_str = dir.to_string_lossy().to_string();
+    if dir_str.is_empty() {
+        catalog.error =
+            "未解析到模型目录（设置 LLM_IME_MODEL_DIR，或确认 backend\\model 与后端可执行文件同包）"
+                .to_string();
+        return catalog;
+    }
+    catalog.dir = dir_str;
+    if !dir.is_dir() {
+        catalog.error = format!("模型目录不存在：{}", catalog.dir);
+        return catalog;
+    }
+
+    if let Ok(read_dir) = fs::read_dir(dir) {
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(ext_os) = path.extension() else {
+                continue;
+            };
+            let ext = ext_os.to_string_lossy();
+            if ext != "gguf" && ext != "GGUF" {
+                continue;
+            }
+            let Some(id_os) = path.file_name() else {
+                continue;
+            };
+            let id = id_os.to_string_lossy().to_string();
+            let name_len = id.len().saturating_sub(ext.len() + 1);
+            let name = id[..name_len].to_string();
+            catalog.entries.push(ModelCatalogEntry {
+                id,
+                name,
+                size_bytes: meta.len(),
+                is_default: false,
+            });
+        }
+    }
+
+    catalog.entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut default_name = default_file
+        .and_then(|df| fs::read_to_string(df).ok())
+        .map(|raw| {
+            raw.trim()
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n' && c != '\t')
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    let named_exists = is_safe_leaf_name(&default_name) && dir.join(&default_name).is_file();
+    if !named_exists {
+        default_name = catalog
+            .entries
+            .first()
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| DEFAULT_FALLBACK_MODEL_ID.to_string());
+    }
+
+    catalog.default_id = default_name.clone();
+    for entry in &mut catalog.entries {
+        entry.is_default = entry.id.eq_ignore_ascii_case(&default_name);
+    }
+
+    if catalog.entries.is_empty() {
+        catalog.error = format!("模型目录中未发现 .gguf 模型：{}", catalog.dir);
+    }
+
+    catalog
+}
+
+fn read_env_model(path: Option<&Path>) -> String {
+    let Some(p) = path else {
+        return String::new();
+    };
+    let Ok(content) = fs::read_to_string(p) else {
+        return String::new();
+    };
+    read_env_file_value(&content, "LLM_IME_MODEL")
+}
+
+pub fn resolve_next_model(
+    catalog: &ModelCatalog,
+    package_env: Option<&Path>,
+    session_env: Option<&Path>,
+) -> NextModelResolution {
+    let session_value = read_env_model(session_env);
+    if !session_value.is_empty() {
+        return NextModelResolution {
+            path: session_value,
+            source: NextModelSource::SessionEnv,
+        };
+    }
+    let package_value = read_env_model(package_env);
+    if !package_value.is_empty() {
+        return NextModelResolution {
+            path: package_value,
+            source: NextModelSource::PackageEnv,
+        };
+    }
+    if catalog.dir.is_empty() {
+        return NextModelResolution {
+            path: String::new(),
+            source: NextModelSource::None,
+        };
+    }
+    NextModelResolution {
+        path: Path::new(&catalog.dir)
+            .join(&catalog.default_id)
+            .to_string_lossy()
+            .to_string(),
+        source: NextModelSource::ModelDefault,
+    }
+}
