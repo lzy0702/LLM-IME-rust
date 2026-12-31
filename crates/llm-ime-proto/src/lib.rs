@@ -2,6 +2,7 @@
 
 pub mod discovery;
 pub mod env_file;
+pub mod lim2;
 pub mod settings;
 pub mod utf16;
 
@@ -10,6 +11,11 @@ pub use discovery::{
     ServerDiscovery, admin_page_url_from_discovery,
 };
 pub use env_file::{merge_env_file_lines, read_env_file_value, remove_env_file_entry};
+pub use lim2::{
+    ClientFrame, ClientMsg, LIM2_MAGIC, LIM2_PROTO_VERSION, MAX_FRAME_BYTES, RpcError,
+    RpcErrorCode, ServerFrame, ServerPush, ServerResp, WireCandidate, decode_lim2_header,
+    decode_lim2_payload, encode_lim2_frame,
+};
 pub use settings::{
     CharsetMode, FrontendSettings, FrontendSettingsPatch, PageKeySettings, PunctStyle,
 };
@@ -27,4 +33,10 @@ pub enum ProtoError {
     InvalidLaunchConfig(String),
     #[error("invalid UTF-16: {0}")]
     InvalidUtf16(String),
+    #[error("bad LIM2 magic")]
+    BadMagic,
+    #[error("LIM2 frame exceeds maximum size")]
+    FrameTooLarge,
+    #[error("postcard error: {0}")]
+    Postcard(String),
 }
