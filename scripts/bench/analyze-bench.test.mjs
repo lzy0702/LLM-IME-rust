@@ -469,8 +469,11 @@ test("keystroke-pipe-bench.mjs --stdin-control excludes warmup keystrokes before
     child.stdout.on("data", (d) => (stdout += d.toString("utf-8")));
     child.stderr.on("data", (d) => (stderr += d.toString("utf-8")));
 
-    // Let warmup run without sending START.
-    await new Promise((r) => setTimeout(r, 120));
+    // Let warmup run without sending START (poll deterministically instead of a fixed sleep).
+    const warmupDeadline = Date.now() + 3000;
+    while (mock.stats.queries === 0 && Date.now() < warmupDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const warmupQueries = mock.stats.queries;
     assert.ok(warmupQueries > 0, "mock server should receive warmup traffic before START");
 

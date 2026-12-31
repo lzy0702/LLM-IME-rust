@@ -293,11 +293,9 @@ fn candidate_wait_constant_and_lost_wakeup_guard() {
     assert_eq!(CANDIDATE_REFRESH_WAIT, Duration::from_millis(400));
 
     let fresh = |input: &mut InputStateMachine| {
-        assert!(input.apply_candidates(
-            input.generation(),
-            &input.raw_keys().to_string(),
-            &[Candidate::new("你", 1)],
-        ));
+        let generation = input.generation();
+        let raw = input.raw_keys().to_string();
+        assert!(input.apply_candidates(generation, &raw, &[Candidate::new("你", 1)]));
     };
 
     // Already fresh returns immediately without waiting.
@@ -706,10 +704,12 @@ fn special_input_modes_and_normal_wu_lv() {
 #[test]
 fn apply_settings_updates_machine() {
     let mut input = InputStateMachine::new();
-    let mut settings = FrontendSettings::default();
-    settings.page_size = 5;
-    settings.punct_style = PunctStyle::Auto;
-    settings.camel_case_english = true;
+    let mut settings = FrontendSettings {
+        page_size: 5,
+        punct_style: PunctStyle::Auto,
+        camel_case_english: true,
+        ..Default::default()
+    };
     settings.page_keys.page_up_down = false;
     settings.page_keys.minus_equal = false;
     settings.page_keys.comma_period = false;
