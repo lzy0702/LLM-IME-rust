@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "description": "Deterministic 3-slice incremental keystroke corpus for LLM-IME latency and energy benchmarks.",
+  "scenarios": {
+    "paced-150ms": {
+      "delayMs": 150,
+      "cancelInFlight": false,
+      "description": "Steady typing (~400 keys/min)"
+    },
+    "burst-70ms": {
+      "delayMs": 70,
+      "cancelInFlight": true,
+      "description": "Fast burst typing (~850 keys/min) triggering in-band CancelGeneration on LIM2"
+    },
+    "max-throughput": {
+      "delayMs": 0,
+      "cancelInFlight": false,
+      "description": "Zero-think-time sequential typing to maximize backend power SNR"
+    }
+  },
+  "contextDepths": {
+    "ctx-warm-512": {
+      "targetTokens": 512,
+      "description": "Short warm session context"
+    },
+    "ctx-deep-3200": {
+      "targetTokens": 3200,
+      "description": "Near-full context under ctx=4096 to exercise hysteresis trimming"
+    }
+  },
+  "entries": [
+    {
+      "slice": "daily_cn",
+      "rawKeys": "nihao",
+      "commitText": "\u4f60\u597d",
+      "isNew": true,
+      "description": "greeting"
+    },
+    {
+      "slice": "daily_cn",
+      "rawKeys": "jintiantianqi",
+      "commitText": "\u4eca\u5929\u5929\u6c14",
+      "isNew": true,
+      "description": "weather phrase"
+    },
+    {
+      "slice": "daily_cn",
+      "rawKeys": "womenyiqiqu",
+      "commitText": "\u6211\u4eec\u4e00\u8d77\u53bb",
+      "isNew": true,
+      "description": "common sentence fragment"
+    },
+    {
+      "slice": "daily_cn",
+      "rawKeys": "zhongguorenmin",
+      "commitText": "\u4e2d\u56fd\u4eba\u6c11",
+      "isNew": true,
+      "description": "four-syllable compound"
+    },
+    {
+      "slice": "daily_cn",
+      "rawKeys": "shurufacishi",
+      "commitText": "\u8f93\u5165\u6cd5\u6d4b\u8bd5",
+      "isNew": true,
+      "description": "ime test phrase"
+    },
+    {
+      "slice": "jianpin",
+      "rawKeys": "nh",
+      "commitText": "\u4f60\u597d",
+      "isNew": true,
+      "description": "2-letter jianpin"
+    },
+    {
+      "slice": "jianpin",
+      "rawKeys": "wsm",
+      "commitText": "\u4e3a\u4ec0\u4e48",
+      "isNew": true,
+      "description": "3-letter jianpin"
+    },
+    {
+      "slice": "jianpin",
+      "rawKeys": "zgr",
+      "commitText": "\u4e2d\u56fd\u4eba",
+      "isNew": true,
+      "description": "3-letter noun jianpin"
+    },
+    {
+      "slice": "jianpin",
+      "rawKeys": "tsg",
+      "commitText": "\u56fe\u4e66\u9986",
+      "isNew": true,
+      "description": "3-letter place jianpin"
+    },
+    {
+      "slice": "jianpin",
+      "rawKeys": "bjsd",
+      "commitText": "\u5317\u4eac\u65f6\u95f4",
+      "isNew": true,
+      "description": "4-letter jianpin"
+    },
+    {
+      "slice": "mixed_en",
+      "rawKeys": "powershellmingling",
+      "commitText": "PowerShell\u547d\u4ee4",
+      "isNew": true,
+      "description": "mixed English and Chinese command"
+    },
+    {
+      "slice": "mixed_en",
+      "rawKeys": "typescriptkaifa",
+      "commitText": "TypeScript\u5f00\u53d1",
+      "isNew": true,
+      "description": "mixed English dev term"
+    },
+    {
+      "slice": "mixed_en",
+      "rawKeys": "rusthouduan",
+      "commitText": "Rust\u540e\u7aef",
+      "isNew": true,
+      "description": "mixed Rust backend term"
+    },
+    {
+      "slice": "mixed_en",
+      "rawKeys": "githubtijiao",
+      "commitText": "GitHub\u63d0\u4ea4",
+      "isNew": true,
+      "description": "mixed GitHub commit term"
+    }
+  ]
+}
