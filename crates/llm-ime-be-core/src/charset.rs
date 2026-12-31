@@ -17,6 +17,15 @@ pub struct CharsetConverter {
 }
 
 impl CharsetConverter {
+    pub fn empty() -> Self {
+        Self {
+            t2s: HashMap::new(),
+            s2t: HashMap::new(),
+            t2s_max_chars: 0,
+            s2t_max_chars: 0,
+        }
+    }
+
     pub fn load(assets_dir: &Path) -> Result<Self, BeError> {
         let dir = assets_dir.join("charset");
         let (t2s, t2s_max_chars) = load_table(&dir.join("t2s.tsv"))?;
