@@ -4,6 +4,8 @@ pub mod candidate_wait;
 pub mod input_state;
 pub mod key;
 pub mod shift_tracker;
+pub mod special_input;
+pub mod symbol_table;
 
 pub use candidate_wait::{CANDIDATE_REFRESH_WAIT, wait_for_candidate_refresh};
 pub use input_state::{
@@ -17,3 +19,7 @@ pub use key::{
 };
 pub use llm_ime_proto::{CharsetMode, FrontendSettings, PunctStyle};
 pub use shift_tracker::track_shift_combo;
+pub use special_input::query_advanced_special_candidates;
+pub use symbol_table::{
+    merge_inline_symbol_candidates, query_symbol_candidates, query_symbol_category_candidates,
+};
