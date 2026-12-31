@@ -28,6 +28,16 @@ jobs:
       - name: Legacy C++ wire protocol tests
         run: cargo test -p llm-ime-proto --features legacy-cpp-wire
 
+      - name: Backend tests (no default FFI features)
+        run: |
+          cargo test -p llm-ime-llama --no-default-features
+          cargo test -p llm-ime-backend --no-default-features
+
+      - name: Backend Windows MSVC clippy (no default FFI features)
+        run: |
+          cargo clippy -p llm-ime-llama --no-default-features --lib --tests --target x86_64-pc-windows-msvc -- -D warnings
+          cargo clippy -p llm-ime-backend --no-default-features --lib --tests --target x86_64-pc-windows-msvc -- -D warnings
+
       - name: 3-arch Windows MSVC clippy
         run: |
           for t in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
