@@ -64,6 +64,41 @@ pub fn pinyin_segmentations(keys: &str, op: &PinyinOptions) -> Vec<PinyinSegment
     pinyin_segmentations_with_scores(keys, op, &ScoreCallbacks::default(), 3)
 }
 
+/// Returns true if `s` is a valid complete pinyin syllable.
+pub fn is_pinyin_syllable(s: &str) -> bool {
+    !s.is_empty() && s.is_ascii() && table().set.contains(s)
+}
+
+/// Returns true if `s` is a prefix of at least one valid pinyin syllable.
+pub fn is_pinyin_prefix(s: &str) -> bool {
+    !s.is_empty() && s.is_ascii() && table().by_prefix.contains_key(s)
+}
+
+/// Returns the maximum character length of any pinyin syllable in the table.
+pub fn max_pinyin_syllable_len() -> usize {
+    table().max_len
+}
+
+/// Returns true when `piece` (2..=16 ASCII letters) can be corrected into complete pinyin
+/// syllables via the 5-tier typo corrector.
+pub fn is_pinyin_correctable(piece: &str) -> bool {
+    if piece.len() < 2 || piece.len() > 16 || !piece.is_ascii() {
+        return false;
+    }
+    let mode = if piece.len() <= 12 {
+        CorrectionMode::Thorough
+    } else {
+        CorrectionMode::Shallow
+    };
+    let scores = ScoreCallbacks::default();
+    for variant in correction_variants(piece, mode) {
+        if segment_piece(&variant.text, &scores, false).is_some_and(|seg| !seg.partial) {
+            return true;
+        }
+    }
+    false
+}
+
 const REAL_PINYIN: [&str; 413] = [
     "ba","bo","bai","bei","bao","ban","ben","bang","beng","bi","bie","biao","bian","bin","bing","bu",
     "pa","po","pai","pei","pao","pou","pan","pen","pang","peng","pi","pie","piao","pian","pin","ping","pu",
@@ -140,13 +175,13 @@ fn is_single_letter(s: &str) -> bool {
     SINGLE_LETTERS.contains(&s)
 }
 
-type PairScoreFn<'a> = dyn Fn(&str, &str) -> f64 + 'a;
-type SyllableScoreFn<'a> = dyn Fn(&str) -> f64 + 'a;
+pub type PairScoreFn<'a> = dyn Fn(&str, &str) -> f64 + 'a;
+pub type SyllableScoreFn<'a> = dyn Fn(&str) -> f64 + 'a;
 
 #[derive(Default)]
-struct ScoreCallbacks<'a> {
-    syllable_pair_score: Option<&'a PairScoreFn<'a>>,
-    syllable_score: Option<&'a SyllableScoreFn<'a>>,
+pub struct ScoreCallbacks<'a> {
+    pub syllable_pair_score: Option<&'a PairScoreFn<'a>>,
+    pub syllable_score: Option<&'a SyllableScoreFn<'a>>,
 }
 
 impl ScoreCallbacks<'_> {
@@ -1080,7 +1115,7 @@ fn keys_to_pinyin_dp(keys: &str, op: &PinyinOptions, scores: &ScoreCallbacks<'_>
     Some(groups)
 }
 
-fn pinyin_segmentations_with_scores(
+pub fn pinyin_segmentations_with_scores(
     keys: &str,
     op: &PinyinOptions,
     scores: &ScoreCallbacks<'_>,

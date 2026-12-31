@@ -1,15 +1,23 @@
 #![forbid(unsafe_code)]
 
+pub mod candidates;
 pub mod char_index;
 pub mod charset;
 pub mod dict;
 pub mod engine;
+pub mod english;
+pub mod mixed_candidates;
+pub mod mixed_input;
 pub mod model_index;
 pub mod pinyin;
 pub mod test_support;
 pub mod user_lexicon;
 pub mod utf8;
 
+pub use candidates::{
+    CandidateEngine, RankedCandidate, SentenceCompleter, SentenceCompletion, dict_path_margin,
+    promote_homophone, sort_tiered, user_word_score,
+};
 pub use char_index::{CharEntry, CharIndex, char_score};
 pub use charset::CharsetConverter;
 pub use dict::{Dict, DictEntry, SentencePath, SyllableLattice, word_cost};
@@ -17,10 +25,18 @@ pub use engine::{
     CancelToken, DeviceBackend, DeviceInfo, DeviceKind, InferenceEngine, KvPos,
     MockInferenceEngine, TokenId,
 };
+pub use english::EnglishLexicon;
+pub use mixed_candidates::{MixedEnv, build_mixed_candidates};
+pub use mixed_input::{
+    MixedSegment, MixedSegmentKind, MixedSplit, MixedSplitKind, STRONG_CN_JIANPIN_FREQ,
+    ends_with_english_text, has_strong_cn_jianpin, is_short_english_word, split_mixed_input,
+};
 pub use model_index::{ModelIndex, ModelMatch};
 pub use pinyin::{
-    PinyinOptions, PinyinSegmentation, SegmentationKind, ZiIndAndKey, ZiIndL, is_full_pinyin,
-    pinyin_segmentations,
+    PairScoreFn, PinyinOptions, PinyinSegmentation, ScoreCallbacks, SegmentationKind,
+    SyllableScoreFn, ZiIndAndKey, ZiIndL, is_full_pinyin, is_pinyin_correctable, is_pinyin_prefix,
+    is_pinyin_syllable, max_pinyin_syllable_len, pinyin_segmentations,
+    pinyin_segmentations_with_scores,
 };
 pub use user_lexicon::{
     BoostableCandidate, PersistSnapshot, UserLexicon, UserWordHit, normalize_learned_word,
