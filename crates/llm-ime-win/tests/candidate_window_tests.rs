@@ -168,18 +168,23 @@ fn mouse_wheel_clips_scroll_offset() {
     let hwnd = win.hwnd().unwrap();
     let wheel_up = WPARAM((120u16 as usize) << 16);
     let wheel_down = WPARAM(((-120i16) as u16 as usize) << 16);
+    let max_offset = (win.layout().height - 60.0).max(0.0);
+    assert!(max_offset > 0.0, "expected scrollable overflow");
+
     for _ in 0..20 {
         unsafe {
-            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_up), Some(LPARAM(0)));
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_down), Some(LPARAM(0)));
         }
     }
-    let max_offset = (win.layout().height - 60.0).max(0.0);
+    assert!(
+        win.scroll_offset() > 0.0,
+        "wheel down should advance scroll_offset"
+    );
     assert!(win.scroll_offset() <= max_offset + 0.01);
-    assert!(win.scroll_offset() >= 0.0);
 
     for _ in 0..40 {
         unsafe {
-            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_down), Some(LPARAM(0)));
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_up), Some(LPARAM(0)));
         }
     }
     assert!((win.scroll_offset() - 0.0).abs() < 0.01);

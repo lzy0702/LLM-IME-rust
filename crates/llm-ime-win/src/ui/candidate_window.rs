@@ -826,7 +826,7 @@ impl CandidateWindowInner {
             }
             WM_MOUSEWHEEL => {
                 let delta = hiword(wparam.0) as i16;
-                self.scroll_by_lines(if delta > 0 { 1 } else { -1 });
+                self.scroll_by_lines(if delta > 0 { -1 } else { 1 });
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -1128,8 +1128,16 @@ impl CandidateWindow {
     }
 
     pub fn set_viewport_height_limit(&self, height_dips: f32) {
-        self.inner.viewport_height_limit.set(height_dips.max(0.0));
+        let limit = height_dips.max(0.0);
+        self.inner.viewport_height_limit.set(limit);
         let _ = self.inner.ensure_layout(-1.0);
+        let layout_height = self.inner.layout.borrow().height;
+        let vh = if limit > 0.0 {
+            layout_height.min(limit)
+        } else {
+            layout_height
+        };
+        self.inner.viewport_height.set(vh);
         self.inner.clamp_scroll_offset();
         if let Some(hwnd) = self.inner.hwnd() {
             unsafe {
