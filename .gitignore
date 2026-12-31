@@ -22,6 +22,7 @@ coverage
 # Build Outputs
 dist
 release/
+/target/
 
 # Local toolchains / vendored sources (llama.cpp sources, OpenVINO, vcpkg)
 .tools/
