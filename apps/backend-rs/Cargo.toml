@@ -5,12 +5,13 @@ edition.workspace = true
 
 [features]
 default = ["llama-ffi"]
-llama-ffi = []
+llama-ffi = ["dep:llm-ime-llama"]
 
 [dependencies]
 axum = "0.8"
 http = "1"
 llm-ime-be-core = { path = "../../crates/llm-ime-be-core" }
+llm-ime-llama = { path = "../../crates/llm-ime-llama", optional = true }
 llm-ime-proto = { path = "../../crates/llm-ime-proto" }
 serde.workspace = true
 serde_json.workspace = true

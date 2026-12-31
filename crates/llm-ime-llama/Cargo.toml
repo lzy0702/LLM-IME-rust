@@ -1,0 +1,12 @@
+[package]
+name = "llm-ime-llama"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["link-llama"]
+link-llama = []
+
+[dependencies]
+llm-ime-be-core = { path = "../llm-ime-be-core" }
+llm-ime-proto = { path = "../llm-ime-proto" }

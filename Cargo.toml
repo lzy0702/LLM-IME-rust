@@ -5,6 +5,7 @@ members = [
     "crates/llm-ime-fe-core",
     "crates/llm-ime-be-core",
     "crates/llm-ime-win",
+    "crates/llm-ime-llama",
     "apps/ime-rs",
     "apps/backend-rs",
 ]
