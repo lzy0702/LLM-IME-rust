@@ -9,7 +9,6 @@ crate-type = ["cdylib"]
 
 [features]
 default = []
-legacy-cpp-backend = ["llm-ime-win/legacy-cpp-backend"]
 
 [dependencies]
 llm-ime-win = { path = "../../crates/llm-ime-win" }

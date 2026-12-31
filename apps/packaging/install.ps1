@@ -156,6 +156,13 @@ if (Test-Path -LiteralPath $targetRoot -PathType Container) {
 foreach ($name in @("frontend", "backend")) {
   Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination $targetRoot -Recurse -Force
 }
+if (-not $allUsers) {
+  # Grant AppContainer read/execute on frontend/ only; never touch %LOCALAPPDATA%\llm-ime.
+  & icacls $frontendTarget /grant "*S-1-15-2-1:(OI)(CI)(RX)"
+  if ($LASTEXITCODE -ne 0) {
+    throw "icacls failed for AppContainer RX ACL on $frontendTarget (exit $LASTEXITCODE)"
+  }
+}
 foreach ($name in @("install.ps1", "install-sfx.ps1", "uninstall.ps1", "start-backend-hidden.vbs", "README.md", "checksums.txt")) {
   Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination (Join-Path $targetRoot $name) -Force
 }
@@ -209,6 +216,10 @@ try {
   }
   Set-LlmImeUninstallEntry $targetRoot $scope
   if (-not $SkipPrecompile) {
+    $ovRuntime = Join-Path $backendTarget "openvino"
+    if (-not (Test-Path -LiteralPath $ovRuntime -PathType Container)) {
+      Write-Host "Skipping OpenVINO iGPU precompile: no openvino runtime directory packaged."
+    } else {
     # Precompile the OpenVINO prefill/decode graphs once (iGPU; the package ships no NPU
     # runtime, so npu is not precompiled), so the first real launch imports them from the
     # persistent cache instead of compiling. Probe device availability first: without an
@@ -266,6 +277,7 @@ try {
         }
       }
       Remove-Item Env:LLM_IME_PRECOMPILE -ErrorAction SilentlyContinue
+    }
     }
   }
   if ($elevated) {

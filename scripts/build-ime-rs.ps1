@@ -8,8 +8,6 @@ param(
   [ValidateSet("x64", "x86", "ARM64")]
   [string]$Architecture = "x64",
 
-  [switch]$LegacyCppBackend,
-
   [string]$GrantAppContainerAcl = "",
 
   [switch]$SkipTests
@@ -100,12 +98,9 @@ $cargoArgs = @("build", "-p", "llm-ime-dll", "--target", $targetTriple)
 if ($Configuration -eq "Release") {
   $cargoArgs += "--release"
 }
-if ($LegacyCppBackend) {
-  $cargoArgs += @("--features", "llm-ime-win/legacy-cpp-backend")
-}
 
-Write-Host ("=== Building llm-ime-dll ({0}, {1} -> {2}, legacy-cpp-backend={3}) ===" -f `
-  $Configuration, $Architecture, $targetTriple, [bool]$LegacyCppBackend)
+Write-Host ("=== Building llm-ime-dll ({0}, {1} -> {2}) ===" -f `
+  $Configuration, $Architecture, $targetTriple)
 Push-Location $repoRoot
 try {
   Invoke-Checked "cargo" $cargoArgs "cargo build"
@@ -216,11 +211,9 @@ $vcruntimeDeps = @($actualDeps | Where-Object { $_ -match '^vcruntime' })
 if ($vcruntimeDeps.Count -gt 0) {
   throw ("Forbidden vcruntime imports in {0}: {1}" -f $stagedDll, ($vcruntimeDeps -join ", "))
 }
-if (-not $LegacyCppBackend) {
-  $winhttpDeps = @($actualDeps | Where-Object { $_ -ieq "winhttp.dll" })
-  if ($winhttpDeps.Count -gt 0) {
-    throw ("Unexpected winhttp.dll import in {0} without -LegacyCppBackend" -f $stagedDll)
-  }
+$winhttpDeps = @($actualDeps | Where-Object { $_ -ieq "winhttp.dll" })
+if ($winhttpDeps.Count -gt 0) {
+  throw ("Unexpected winhttp.dll import in {0}" -f $stagedDll)
 }
 Write-Host ("Dependents check: PASS ({0})" -f ($actualDeps -join ", "))
 
@@ -248,9 +241,6 @@ if ($GrantAppContainerAcl -ne "") {
 # ---- 7. Tests (unless -SkipTests) --------------------------------------------
 if (-not $SkipTests) {
   $testArgs = @("test", "--workspace")
-  if ($LegacyCppBackend) {
-    $testArgs += @("--features", "llm-ime-win/legacy-cpp-backend")
-  }
   $testDataDir = Join-Path ([IO.Path]::GetTempPath()) ("llm-ime-rs-data-" + $PID + "-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Path $testDataDir -Force | Out-Null
   $hadPrevDataDir = Test-Path Env:LLM_IME_DATA_DIR

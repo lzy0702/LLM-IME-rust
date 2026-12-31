@@ -3,19 +3,9 @@ name = "llm-ime-win"
 version.workspace = true
 edition.workspace = true
 
-[features]
-default = []
-legacy-cpp-backend = [
-    "llm-ime-proto/legacy-cpp-wire",
-    "dep:serde_json",
-    "windows/Win32_Globalization",
-    "windows/Win32_Networking_WinHttp",
-]
-
 [dependencies]
 llm-ime-fe-core = { path = "../llm-ime-fe-core" }
 llm-ime-proto = { path = "../llm-ime-proto" }
-serde_json = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.101"

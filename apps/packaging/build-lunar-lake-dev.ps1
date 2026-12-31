@@ -22,6 +22,7 @@ foreach ($path in @($sevenZip, $openVino, $llamaSource, $model)) {
 if (Test-Path -LiteralPath $distRoot) { Remove-Item -LiteralPath $distRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $stageRepo, (Join-Path $stageRoot ".tools"), (Join-Path $stageRoot "models/MNN-Pocket-0.3B-GGUF") -Force | Out-Null
 $sourcePaths = @(
+  "Cargo.toml", "Cargo.lock", ".cargo", "crates", "apps/ime-rs", "apps/backend-rs",
   "apps/backend-cpp", "apps/server", "apps/ime", "apps/web", "apps/packaging", "scripts", "docs", "packages",
   "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "turbo.json", "tsconfig.json", ".npmrc",
   ".gitignore", ".prettierignore", ".prettierrc", ".env.example", "LICENSE", "README.md"
@@ -55,7 +56,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot "README-LUNAR-LAKE.md") -Destina
 foreach ($name in @(
   "npu-env.ps1", "cuda-env.ps1", "build-cache.ps1", "probe-latency.mjs", "pipe-workload.mjs",
   "cross-device-candidates.mjs", "suzu-long-ime-eval.mjs", "test-pipe-protocol.mjs",
-  "download-model.mjs", "patch-suzu-gguf.py"
+  "download-model.mjs", "patch-suzu-gguf.py", "lib/lim2-client.mjs"
 )) {
   $candidates = @(
     (Join-Path $stageRepo "scripts/$name"),

@@ -9,11 +9,11 @@
     "lint": "turbo lint",
     "format": "turbo format",
     "model:download": "node scripts/download-model.mjs",
-    "ime:build": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/ime/scripts/build.ps1",
+    "ime:build": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-ime-rs.ps1",
     "typecheck": "turbo typecheck",
     "web:dev": "pnpm --filter web dev",
     "web:build": "pnpm --filter web build",
-    "backend:build": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/backend-cpp/build.ps1 -Variant all",
+    "backend:build": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-backend-rs.ps1 -Variant vulkan-cuda",
     "backend:start": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/backend-cpp/start.ps1"
   },
   "devDependencies": {

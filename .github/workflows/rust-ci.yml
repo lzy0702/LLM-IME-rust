@@ -25,9 +25,6 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace --exclude llm-ime-llama --exclude llm-ime-backend
 
-      - name: Legacy C++ wire protocol tests
-        run: cargo test -p llm-ime-proto --features legacy-cpp-wire
-
       - name: Backend tests (no default FFI features)
         run: |
           cargo test -p llm-ime-llama --no-default-features
@@ -43,8 +40,6 @@ jobs:
           for t in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
             echo "=== clippy $t (default) ==="
             cargo clippy -p llm-ime-win -p llm-ime-dll --lib --tests --target "$t" -- -D warnings
-            echo "=== clippy $t (legacy-cpp-backend) ==="
-            cargo clippy -p llm-ime-win -p llm-ime-dll --features llm-ime-win/legacy-cpp-backend --lib --tests --target "$t" -- -D warnings
           done
 
   windows-msvc-gate:
@@ -58,11 +53,6 @@ jobs:
           targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Build, gate, and test (x64, legacy-cpp-backend)
-        run: |
-          pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture x64 -LegacyCppBackend -SkipTests
-          cargo test -p llm-ime-win --features legacy-cpp-backend
 
       - name: Build, stage, gate, and test (x64, default LIM2)
         run: pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture x64

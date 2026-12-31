@@ -2,8 +2,6 @@
 
 pub mod discovery;
 pub mod env_file;
-#[cfg(feature = "legacy-cpp-wire")]
-pub mod legacy;
 pub mod lim2;
 pub mod model_catalog;
 pub mod settings;

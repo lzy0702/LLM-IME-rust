@@ -80,8 +80,24 @@ assetsPath = fso.BuildPath(backendDir, "assets")
 webPath = fso.BuildPath(backendDir, "web")
 openvinoPath = fso.BuildPath(backendDir, "openvino")
 
+Dim cudaDir, cudaEnvPath, pathPrefix
 shell.CurrentDirectory = backendDir
-shell.Environment("PROCESS").Item("PATH") = openvinoPath & ";" & backendDir & ";" & shell.Environment("PROCESS").Item("PATH")
+pathPrefix = ""
+cudaDir = fso.BuildPath(backendDir, "cuda")
+If fso.FolderExists(cudaDir) Then
+  pathPrefix = cudaDir & ";"
+End If
+If fso.FolderExists(openvinoPath) Then
+  pathPrefix = pathPrefix & openvinoPath & ";"
+End If
+pathPrefix = pathPrefix & backendDir & ";"
+shell.Environment("PROCESS").Item("PATH") = pathPrefix & shell.Environment("PROCESS").Item("PATH")
+cudaEnvPath = shell.Environment("PROCESS").Item("CUDA_PATH")
+If Len(cudaEnvPath) > 0 Then
+  If fso.FolderExists(fso.BuildPath(cudaEnvPath, "bin")) Then
+    shell.Environment("PROCESS").Item("PATH") = shell.Environment("PROCESS").Item("PATH") & ";" & fso.BuildPath(cudaEnvPath, "bin")
+  End If
+End If
 shell.Environment("PROCESS").Item("LLM_IME_MODEL") = modelPath
 shell.Environment("PROCESS").Item("LLM_IME_ASSETS") = assetsPath
 shell.Environment("PROCESS").Item("LLM_IME_WEB_DIST") = webPath

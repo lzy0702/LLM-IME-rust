@@ -28,7 +28,8 @@ param(
   [switch]$SkipTests,
   [switch]$SkipArchive,
   [switch]$SkipVerify,
-  [switch]$AllowDirty
+  [switch]$AllowDirty,
+  [switch]$BundleCudaRuntime
 )
 
 $ErrorActionPreference = "Stop"
@@ -136,19 +137,14 @@ $diagMarkers = @(
   "LLM_IME_CANCEL_TRACE", "LLM_IME_CANCEL_EPOCH", "cancel: type=", "DumpNow",
   "LLM_IME_TEST_MODEL", "latency_trace"
 )
-$openvinoRoot = if ($env:INTEL_OPENVINO_DIR) { $env:INTEL_OPENVINO_DIR } else {
-  Join-Path $ToolsRoot "openvino_toolkit_windows_2026.5.1.23908.ab249a03430_x86_64"
-}
-$ovBin = Join-Path $openvinoRoot "runtime/bin/intel64/Release"
-$ovTbb = Join-Path $openvinoRoot "runtime/3rdparty/tbb/bin"
 $testAssets = Join-Path $repoRoot "apps/server/assets"
 if (-not (Test-Path -LiteralPath (Join-Path $testAssets "dict/ms_dict.tsv") -PathType Leaf)) {
-  Log "ERROR: apps/server/assets/dict/ms_dict.tsv not found. The static dictionary is not committed; regenerate it locally: node scripts/extract-ms-dict.mjs; node scripts/extract-ms-lex.mjs; node scripts/gen-dict.mjs (see README '静态词库（微软拼音）')."
+  Log "ERROR: apps/server/assets/dict/ms_dict.tsv not found. The static dictionary is not committed; regenerate it locally: node scripts/extract-ms-dict.mjs; node scripts/extract-ms-lex.mjs; node scripts/gen-dict.mjs."
   exit 1
 }
 $webDist = Join-Path $repoRoot "apps/web/dist"
 $imeBuild = Join-Path $repoRoot "apps/ime/build"
-$backendBuild = Join-Path $repoRoot "apps/backend-cpp/build"
+$backendBuild = Join-Path $repoRoot "apps/backend-cpp/build-vulkan-cuda"
 $imeDllPath = Join-Path $imeBuild "Release/LlmIme.dll"
 $backendExePath = Join-Path $backendBuild "llm_ime_backend.exe"
 $nihaoTop1 = [string][char]0x4F60 + [char]0x597D  # ni-hao
@@ -165,7 +161,7 @@ function Test-DiagMarkers([string]$Path) {
 }
 
 # ---- preflight ------------------------------------------------------------------
-Log "=== release matrix $Version (M35 rebuild); work root: $workRoot"
+Log "=== release matrix $Version (Rust LIM2 cutover); work root: $workRoot"
 $head = (& git -C $repoRoot rev-parse HEAD).Trim()
 Log "HEAD: $head (release baseline $ExpectCommit)"
 if (-not $ExpectCommit) {
@@ -173,7 +169,7 @@ if (-not $ExpectCommit) {
 }
 # Working tree (not just committed trees) must match the pinned baseline, and the tree
 # must be clean so the shipped bytes equal the verified commit.
-& git -C $repoRoot diff --quiet $ExpectCommit -- apps/backend-cpp apps/ime apps/server apps/web
+& git -C $repoRoot diff --quiet $ExpectCommit -- Cargo.toml Cargo.lock .cargo crates apps/ime-rs apps/backend-rs scripts apps/packaging apps/server apps/web
 if ($LASTEXITCODE -ne 0) { throw "working-tree build inputs differ from release baseline $ExpectCommit" }
 $dirty = @(& git -C $repoRoot status --porcelain)
 if ($dirty.Count -and -not $AllowDirty) { throw "uncommitted changes present (git status --porcelain: $($dirty.Count) entries); pass -AllowDirty to override" }
@@ -186,18 +182,15 @@ foreach ($pair in @(@($Cpm5Gguf, $cpm5ExpectedSha, $cpm5ExpectedSize, "cpm5"), @
   Log ("{0} model: {1} B, sha256 {2}" -f $label, $size, $sha)
   if ($size -ne $wantSize -or $sha -ne $wantSha) { throw "$label model mismatch (size $size / sha $sha)" }
 }
-if (-not (Test-Path -LiteralPath (Join-Path $ovBin "openvino.dll") -PathType Leaf)) { throw "OpenVINO runtime missing: $ovBin" }
-$ovVersion = (Get-Item -LiteralPath (Join-Path $ovBin "openvino.dll")).VersionInfo.FileVersion
-Log "OpenVINO runtime: $openvinoRoot (openvino.dll $ovVersion)"
-if ($ovVersion -notlike "2026.5.1*") { throw "Unexpected OpenVINO version: $ovVersion" }
-foreach ($dll in @("bin/llama.dll", "bin/ggml-openvino.dll")) {
-  if (-not (Test-Path -LiteralPath (Join-Path $ToolsRoot "llama-cpp-openvino-build/$dll") -PathType Leaf)) {
-    throw "llama.cpp prebuilt DLL missing: $ToolsRoot/llama-cpp-openvino-build/$dll"
+$llamaVcBin = Join-Path $ToolsRoot "llama-cpp-vulkan-cuda-build/bin"
+foreach ($dll in @("llama.dll", "ggml-vulkan.dll", "ggml-cuda.dll")) {
+  if (-not (Test-Path -LiteralPath (Join-Path $llamaVcBin $dll) -PathType Leaf)) {
+    throw "llama.cpp prebuilt DLL missing: $llamaVcBin/$dll"
   }
 }
-$ggmlCpuDlls = @(Get-ChildItem -LiteralPath (Join-Path $ToolsRoot "llama-cpp-openvino-build/bin") -Filter "ggml-cpu-*.dll" -ErrorAction SilentlyContinue)
+$ggmlCpuDlls = @(Get-ChildItem -LiteralPath $llamaVcBin -Filter "ggml-cpu-*.dll" -ErrorAction SilentlyContinue)
 if (-not $ggmlCpuDlls.Count) {
-  throw "llama.cpp ggml-cpu backend DLLs missing: $ToolsRoot/llama-cpp-openvino-build/bin/ggml-cpu-*.dll"
+  throw "llama.cpp ggml-cpu backend DLLs missing: $llamaVcBin/ggml-cpu-*.dll"
 }
 if (-not (Test-Path -LiteralPath $SevenZip -PathType Leaf)) { throw "7-Zip-Zstandard missing: $SevenZip" }
 if (-not (Test-Path -LiteralPath (Join-Path $NodeDir "node.exe") -PathType Leaf)) { throw "node.exe missing: $NodeDir" }
@@ -224,71 +217,14 @@ if (-not $SkipBuild) {
   Log ("web dist: index.html + assets; M14 context settings markers in bundle: 8192={0} contextSlots-ish={1}" -f `
     $webText.Contains("8192"), ($webText.Contains("contextSize") -or $webText.Contains([string][char]0x4E0A + [string][char]0x4E0B + [string][char]0x6587)))
 
-  Log "=== Build: ime frontend (VS2026, Release, CTest wiring) ==="
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
-  $vsPath = & $vswhere -version "[18.0,19.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-  if (-not $vsPath) { throw "VS2026 C++ tools not found" }
-  $cmakeRoot = Join-Path $vsPath "Common7/IDE/CommonExtensions/Microsoft/CMake"
-  $imeCmake = Join-Path $cmakeRoot "CMake/bin/cmake.exe"
-  $imeCtest = Join-Path $cmakeRoot "CMake/bin/ctest.exe"
-  $msbuild = Join-Path $vsPath "MSBuild/Current/Bin/MSBuild.exe"
-  foreach ($t in @($imeCmake, $imeCtest, $msbuild)) {
-    if (-not (Test-Path -LiteralPath $t -PathType Leaf)) { throw "IME tool missing: $t" }
-  }
-  Log "IME toolchain: $vsPath"
-  # The cancellation suite pulls apps/backend-cpp in as a subproject, so the ime
-  # configure needs the same llama.cpp source/build trees as the backend phase.
-  $imeLlamaBuild = Join-Path $ToolsRoot "llama-cpp-openvino-build"
-  & $imeCmake -S (Join-Path $repoRoot "apps/ime") -B $imeBuild -G "Visual Studio 18 2026" -A x64 `
-    "-DCMAKE_CONFIGURATION_TYPES=Release" "-DBUILD_TESTING=ON" "-DLLM_IME_ARCH=x64" `
-    "-DLLM_IME_TEST_MODEL=$Cpm5Gguf" "-DLLM_IME_TEST_ASSETS=$testAssets" `
-    "-DLLM_IME_TOOLS_ROOT=$($ToolsRoot.Replace('\', '/'))" `
-    "-DLLAMA_SRC=$($ToolsRoot.Replace('\', '/'))/llama-cpp-master" `
-    "-DLLAMA_BUILD=$($imeLlamaBuild.Replace('\', '/'))"
-  Check "ime cmake configure" $LASTEXITCODE
-  & $msbuild (Join-Path $imeBuild "llm_ime_frontend.slnx") /m /nologo /verbosity:minimal `
-    /p:Configuration=Release /p:Platform=x64
-  Check "ime MSBuild Release" $LASTEXITCODE
-  # M31: backend-cpp enters the ime tree via add_subdirectory(... EXCLUDE_FROM_ALL) and only
-  # llm_ime_backend is add_dependencies'ed (cancellation suite), so the sln default build
-  # never produces ime_replay_gate.exe even though backend-cpp's add_test registers it in
-  # the ime-tree ctest (ctest #14 "Not Run" without this). Build the generated vcxproj
-  # directly (solution-level /t:<target> hits MSB4057 on ZERO_CHECK); its ProjectReferences
-  # build the ime_core chain first, and M34's POST_BUILD staging runs with it.
-  & $msbuild (Join-Path (Join-Path $imeBuild "backend-cpp") "ime_replay_gate.vcxproj") `
-    /m /nologo /verbosity:minimal /p:Configuration=Release /p:Platform=x64
-  Check "ime replay-gate target (M31, EXCLUDE_FROM_ALL)" $LASTEXITCODE
+  Log "=== Build: ime frontend (Rust LlmIme.dll, Release) ==="
+  & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts/build-ime-rs.ps1") -Configuration Release -Architecture x64 -SkipTests
+  Check "build-ime-rs.ps1" $LASTEXITCODE
 
-  Log "=== Build: backend (openvino variant, /W4 /WX, AVX2 from CMakeLists, cached llama tree) ==="
-  $env:LLM_IME_TOOLS_ROOT = $ToolsRoot
-  Remove-Item Env:INTEL_OPENVINO_DIR -ErrorAction SilentlyContinue
-  . (Join-Path $repoRoot "scripts/npu-env.ps1")
-  $clInfo = Get-Command cl.exe
-  Log "backend cl: $($clInfo.VersionInfo.FileVersion) ($($clInfo.Source))"
-  $llamaBuild = Join-Path $ToolsRoot "llama-cpp-openvino-build"
-  $libExe = Join-Path (Split-Path $clInfo.Source -Parent) "lib.exe"
-  $rcExe = Get-Command rc.exe -ErrorAction SilentlyContinue
-  $cfg = @(
-    "-DCMAKE_BUILD_TYPE=Release",
-    "-DLLM_IME_TOOLS_ROOT=$($ToolsRoot.Replace('\', '/'))",
-    "-DLLAMA_SRC=$($ToolsRoot.Replace('\', '/'))/llama-cpp-master",
-    "-DLLAMA_BUILD=$($llamaBuild.Replace('\', '/'))",
-    "-DCMAKE_C_COMPILER=$($env:CC)",
-    "-DCMAKE_CXX_COMPILER=$($env:CXX)",
-    "-DCMAKE_AR=$($libExe.Replace('\', '/'))",
-    # /wd4456 (global CMAKE_CXX_FLAGS): test/mem_load.cpp (dev-only A/B tool, apps/backend-cpp
-    # scope, out of M17 scope) has a legacy shadowing t0 declaration that /WX turns into
-    # C2220. Product TUs (src/main.cpp + all src/*.cpp) were verified C4456-clean with
-    # cl /Zs /W4 /we4456 (0 hits; review r1), so the suppression masks nothing shipped and
-    # code generation is unaffected. See the tower finding filed with this run.
-    # /arch:AVX2 is set by apps/backend-cpp/CMakeLists.txt (product AVX2 baseline), not here.
-    "-DCMAKE_CXX_FLAGS=/utf-8 /W4 /WX /EHsc /D_CRT_SECURE_NO_WARNINGS /wd4456"
-  )
-  if ($rcExe) { $cfg += "-DCMAKE_RC_COMPILER=$($rcExe.Source.Replace('\', '/'))" }
-  & $CMake -S (Join-Path $repoRoot "apps/backend-cpp") -B $backendBuild -G Ninja @cfg
-  Check "backend cmake configure" $LASTEXITCODE
-  & $CMake --build $backendBuild --parallel 8
-  Check "backend build" $LASTEXITCODE
+  Log "=== Build: backend (Rust llm_ime_backend.exe, vulkan-cuda variant, Release) ==="
+  & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts/build-backend-rs.ps1") -Variant vulkan-cuda -Configuration Release -ToolsRoot $ToolsRoot -SkipTests
+  Check "build-backend-rs.ps1" $LASTEXITCODE
+  if (-not (Test-Path -LiteralPath $imeDllPath -PathType Leaf)) { throw "frontend dll missing: $imeDllPath" }
   if (-not (Test-Path -LiteralPath $backendExePath -PathType Leaf)) { throw "backend exe missing: $backendExePath" }
   Log ("built artifacts: LlmIme.dll {0}; llm_ime_backend.exe {1}" -f `
     (Sha256 $imeDllPath), (Sha256 $backendExePath))
@@ -301,26 +237,32 @@ if ($SkipBuild) {
   }
 }
 if (-not $SkipTests) {
-  # The cancellation suite spawns the backend exe (ime-tree subproject build),
-  # whose ggml-openvino.dll needs the OpenVINO runtime on PATH. A full build
-  # phase supplies this via npu-env's setupvars; -SkipBuild must prepend it here
-  # (three 129.4s discovery-timeout failures traced to this before the fix).
-  $env:PATH = "$ovBin;$ovTbb;$env:PATH"
-  Log "=== ime CTest (full) ==="
-  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
-  $vsPath = & $vswhere -version "[18.0,19.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-  $cmakeRoot = Join-Path $vsPath "Common7/IDE/CommonExtensions/Microsoft/CMake"
-  $imeCtest = Join-Path $cmakeRoot "CMake/bin/ctest.exe"
-  & $imeCtest --test-dir $imeBuild -C Release --output-on-failure
-  Check "ime ctest" $LASTEXITCODE
+  Log "=== Rust workspace unit tests (release, pure LIM2) ==="
+  Push-Location $repoRoot
+  try {
+    & cargo test --release --workspace --exclude llm-ime-llama --exclude llm-ime-backend
+    Check "cargo test --release --workspace (frontend/proto)" $LASTEXITCODE
 
-  Log "=== TextService regression (direct run) ==="
-  $tsExe = Join-Path $imeBuild "Release/LlmImeTextServiceTests.exe"
-  $env:LLM_IME_DATA_DIR = Join-Path $testsRoot "textservice"
-  New-Item -ItemType Directory -Path $env:LLM_IME_DATA_DIR -Force | Out-Null
-  & $tsExe
-  Check "text_service_tests direct" $LASTEXITCODE
-  Remove-Item Env:LLM_IME_DATA_DIR
+    Log "=== llm-ime-win integration tests ==="
+    & cargo test --release -p llm-ime-win
+    Check "cargo test --release -p llm-ime-win" $LASTEXITCODE
+
+    Log "=== cancellation_lim2 (6 scenarios) ==="
+    $env:LLM_IME_LLAMA_BUILD_DIR = Join-Path $ToolsRoot "llama-cpp-vulkan-cuda-build"
+    $env:LLM_IME_TEST_MODEL = $Cpm5Gguf
+    $env:LLM_IME_TEST_ASSETS = $testAssets
+    & cargo test --release -p llm-ime-backend --test cancellation_lim2
+    Check "cancellation_lim2" $LASTEXITCODE
+
+    Log "=== real_model_gates (user_words T1-T10, replay_gate, chat_template, context 25%) ==="
+    & cargo test --release -p llm-ime-backend --test real_model_gates
+    Check "real_model_gates" $LASTEXITCODE
+  } finally {
+    Remove-Item Env:LLM_IME_LLAMA_BUILD_DIR -ErrorAction SilentlyContinue
+    Remove-Item Env:LLM_IME_TEST_MODEL -ErrorAction SilentlyContinue
+    Remove-Item Env:LLM_IME_TEST_ASSETS -ErrorAction SilentlyContinue
+    Pop-Location
+  }
 
   Log "=== diag marker scan (built binaries) ==="
   foreach ($b in @($imeDllPath, $backendExePath)) {
@@ -329,7 +271,7 @@ if (-not $SkipTests) {
     if ($hits.Count) { throw "diagnostic markers present in $b" }
   }
 
-  Log "=== installer_user_scope direct run (==CASE evidence; CTest runs it too) ==="
+  Log "=== installer_user_scope direct run (==CASE evidence) ==="
   $isWork = Join-Path $testsRoot "installer-user-scope"
   New-Item -ItemType Directory -Path $isWork -Force | Out-Null
   $isOut = & pwsh -NoProfile -ExecutionPolicy Bypass `
@@ -342,44 +284,12 @@ if (-not $SkipTests) {
   $isSections = @(Select-String -LiteralPath $isScript -Pattern "# ---- case \d+:").Count
   $isPassed = @($isOut | Select-String -Pattern "locked-file regression passed").Count -eq 1
   $isTail = (@($isOut) | Select-Object -Last 2) -join " | "
-  Log ("installer_user_scope: exit {0}, ==CASE prints {1}, case sections {2}, passed line {3} — {4}" -f `
+  Log ("installer_user_scope: exit {0}, ==CASE prints {1}, case sections {2}, passed line {3} -- {4}" -f `
     $LASTEXITCODE, $isCases, $isSections, $isPassed, $isTail)
   if ($isSections -lt 19 -or -not $isPassed) {
     throw "installer_user_scope evidence: sections $isSections < 19 or passed line missing"
   }
   Check "installer_user_scope direct" $LASTEXITCODE
-
-  Log "=== backend regressions (run-existing-tests + direct) ==="
-  $ovLibs = "$ovBin;$ovTbb"
-  & pwsh -NoProfile -ExecutionPolicy Bypass -File $RunExistingTests `
-    -Label ("rel" + $Version.Replace(".", "")) -BuildDir $backendBuild -OvLibs $ovLibs -Device cpu `
-    -Model $MnnGguf -Assets $testAssets -WebDist $webDist -WorkDir $testsRoot
-  Check "run-existing-tests (dict/cand/probe/test_client)" $LASTEXITCODE
-  $env:PATH = "$backendBuild;$ovBin;$ovTbb;$env:PATH"
-  $direct = @(
-    @{ Exe = "ime_user_words_test.exe"; Args = @($testAssets); Label = "user_words T1-T8" },
-    @{ Exe = "ime_settings_test.exe"; Args = @((Join-Path $testsRoot "settings")); Label = "settings" },
-    @{ Exe = "ime_chat_template_test.exe"; Args = @($MnnGguf, "cpu"); Label = "chat_template" },
-    @{ Exe = "ime_context_test.exe"; Args = @($MnnGguf, "cpu", $testAssets); Label = "context (25% retention)" }
-  )
-  foreach ($t in $direct) {
-    if (-not (Test-Path -LiteralPath $t.Args[0] -PathType Leaf)) {
-      New-Item -ItemType Directory -Path $t.Args[0] -Force | Out-Null
-    }
-    # Bounded retry (one re-run): user_words' tight gates (cold RSS ~60.7/64 MB,
-    # persist P95 ~15/30 ms) flaked under load twice (0.9.1 r2, 0.9.2 r4); a direct
-    # re-run passes both times. Keep a transient load spike from killing the run.
-    $code = -1
-    for ($attempt = 1; $attempt -le 2; $attempt++) {
-      $out = & (Join-Path $backendBuild $t.Exe) @($t.Args) 2>&1
-      $code = $LASTEXITCODE
-      $tail = (@($out) | Select-Object -Last 2) -join " | "
-      Log ("{0} (attempt {1}): exit {2} — {3}" -f $t.Label, $attempt, $code, $tail)
-      if ($code -eq 0) { break }
-    }
-    Check $t.Label $code
-  }
-  $env:PATH = ($env:PATH -split ";" | Where-Object { $_ -and $_ -ne $backendBuild -and $_ -ne $ovBin -and $_ -ne $ovTbb }) -join ";"
 }
 
 # ---- staging ----------------------------------------------------------------------
@@ -425,7 +335,7 @@ function Stage-Package([string]$Set) {
   Log "=== Stage $Set -> $fullRoot"
   if (Test-Path -LiteralPath $fullRoot) { Remove-Item -LiteralPath $fullRoot -Recurse -Force }
   New-Item -ItemType Directory -Path "$fullRoot/frontend/scripts", "$fullRoot/frontend/assets", "$fullRoot/frontend/docs", `
-    "$fullRoot/backend/model", "$fullRoot/backend/openvino" -Force | Out-Null
+    "$fullRoot/backend/model" -Force | Out-Null
   # Frontend.
   Copy-Item -LiteralPath (Join-Path $imeBuild "Release/LlmIme.dll") -Destination "$fullRoot/frontend/LlmIme.dll" -Force
   Copy-Item -LiteralPath (Join-Path $repoRoot "apps/ime/assets/llm_ime.ico") -Destination "$fullRoot/frontend/assets/llm_ime.ico" -Force
@@ -438,24 +348,10 @@ function Stage-Package([string]$Set) {
     $src = Join-Path $repoRoot "docs/$name"
     if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination "$fullRoot/frontend/docs/$name" -Force }
   }
-  # Backend exe + staged runtime DLLs (llama/ggml/OpenCL from POST_BUILD; no ggml-cuda, no PDBs).
+  # Backend exe + staged runtime DLLs (llama/ggml-cpu/ggml-vulkan/ggml-cuda; no openvino, no PDBs).
   Copy-Item -LiteralPath (Join-Path $backendBuild "llm_ime_backend.exe") -Destination "$fullRoot/backend/llm_ime_backend.exe" -Force
   Get-ChildItem -LiteralPath $backendBuild -Filter "*.dll" | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination "$fullRoot/backend/$($_.Name)" -Force
-  }
-  # OpenCL.dll: the ggml-openvino backend links the OpenCL ICD loader and the copy in
-  # the llama tree was the official Khronos loader (verified 3.0.6.0, Khronos Group),
-  # so keep one next to the backend. A rebuilt tree no longer carries it; fall back to
-  # the official loader Windows ships in System32 (3.0.8.0 on the build host).
-  $opencl = Join-Path "$fullRoot/backend" "OpenCL.dll"
-  if (-not (Test-Path -LiteralPath $opencl -PathType Leaf)) {
-    $systemOpencl = Join-Path $env:SystemRoot "System32/OpenCL.dll"
-    if (Test-Path -LiteralPath $systemOpencl -PathType Leaf) {
-      Copy-Item -LiteralPath $systemOpencl -Destination $opencl -Force
-      Log "OpenCL.dll: staged the system Khronos ICD loader ($((Get-Item $systemOpencl).VersionInfo.FileVersion))"
-    } else {
-      Log "WARNING: no OpenCL.dll staged; the system ICD loader must exist in System32"
-    }
   }
   # App-local VC++ CRT (see Resolve-VcRedistDirs): fail loud instead of shipping an exe
   # that cannot start on a machine without the VC++ Redistributable.
@@ -466,23 +362,34 @@ function Stage-Package([string]$Set) {
     Copy-Item -LiteralPath $crtSrc -Destination "$fullRoot/backend/$crt" -Force
   }
   Log "VC++ CRT staged: $($vcCrtDlls -join ', ')"
-  # M35 r7: drop M34's exe-dir openvino.dll/tbb12.dll shadow copies. The loader prefers the
-  # exe-dir frontend over the VBS-PATH backend/openvino copy, and OV resolves plugins relative
-  # to the loaded frontend -> GPU plugin unreachable -> CPU-only enumeration (r5/r6: GPU.0
-  # GGML_ABORT; 0.9.1 shipped no OV DLLs in backend/ root and measured igpu=true). The
-  # backend/openvino copy on PATH serves runtime+plugins exactly as in 0.9.1.
+  # Ensure no shadow openvino.dll / tbb12.dll are present in backend/.
   foreach ($shadow in @("openvino.dll", "tbb12.dll")) {
     $shadowPath = Join-Path "$fullRoot/backend" $shadow
     if (Test-Path -LiteralPath $shadowPath -PathType Leaf) { Remove-Item -LiteralPath $shadowPath -Force }
   }
-  # OpenVINO runtime (OV bin + TBB dlls). The NPU compiler/plugin/loader/VM runtime and the
-  # TBB debug DLLs are excluded (user: NPU extras stay out; cpu/iGPU targets). This toolkit
-  # layout ships no plugins.xml, so there is no plugin config to sync; if one appears, drop
-  # its NPU entries the same way.
-  Copy-Item -Path (Join-Path $ovBin "*") -Destination "$fullRoot/backend/openvino" -Force -Recurse
-  Get-ChildItem -LiteralPath "$fullRoot/backend/openvino" -Recurse -Filter "openvino_intel_npu_*.dll" | Remove-Item -Force
-  Get-ChildItem -LiteralPath $ovTbb -Filter "*.dll" | Where-Object { $_.Name -notlike "*_debug.dll" } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination "$fullRoot/backend/openvino/$($_.Name)" -Force
+  # Optional CUDA runtime bundling (default is system CUDA runtime mode).
+  if ($BundleCudaRuntime) {
+    $CudaRoot = $null
+    $CudaVersion = $null
+    . (Join-Path $repoRoot "scripts/cuda-env.ps1")
+    $cudaTarget = "$fullRoot/backend/cuda"
+    New-Item -ItemType Directory -Path $cudaTarget -Force | Out-Null
+    $cudaBinDirs = @()
+    if ($CudaRoot) {
+      $cudaBinDirs += (Join-Path $CudaRoot "bin")
+      $cudaBinDirs += (Join-Path $CudaRoot "bin/x64")
+    }
+    foreach ($pat in @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll")) {
+      $matched = $null
+      foreach ($dir in $cudaBinDirs) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        $found = Get-ChildItem -LiteralPath $dir -Filter $pat -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { $matched = $found; break }
+      }
+      if (-not $matched) { throw "CUDA runtime DLL matching $pat not found in: $($cudaBinDirs -join '; ')" }
+      Copy-Item -LiteralPath $matched.FullName -Destination (Join-Path $cudaTarget $matched.Name) -Force
+      Log "CUDA runtime staged: cuda/$($matched.Name)"
+    }
   }
   # Assets + admin web.
   Copy-Item -LiteralPath $testAssets -Destination "$fullRoot/backend/assets" -Recurse -Force
@@ -509,8 +416,10 @@ function Stage-Package([string]$Set) {
   $bundled = "Bundled model set (``backend\model-default.txt`` = ``$($spec.Default)``):`n$modelLines`n$switchNote"
   $readme = $readme.Replace("<!-- BUNDLED-MODELS -->", $bundled)
   [IO.File]::WriteAllText("$fullRoot/README.md", $readme, [Text.UTF8Encoding]::new($false))
-  # Gate: every CRT dependent is staged and the baseline ggml-cpu DLLs stay AVX2-safe.
-  & (Join-Path $repoRoot "scripts/check-backend-runtime-deps.ps1") -BackendDir "$fullRoot/backend"
+  # Gate: every CRT dependent is staged, vulkan+cuda plugins present, no openvino/tbb, AVX2-safe CPU DLLs.
+  $depCheckArgs = @{ BackendDir = "$fullRoot/backend" }
+  if ($BundleCudaRuntime) { $depCheckArgs["RequireCudaRuntime"] = $true }
+  & (Join-Path $repoRoot "scripts/check-backend-runtime-deps.ps1") @depCheckArgs
   Log "backend runtime dependency gate ok"
   Write-Checksums $fullRoot
   $files = @(Get-ChildItem -LiteralPath $fullRoot -Recurse -File)
@@ -534,7 +443,7 @@ function New-Archive([string]$DirName) {
   } finally { Pop-Location }
   $sha = Sha256 $archive
   $size = (Get-Item -LiteralPath $archive).Length
-  Log ("archive: {0} — {1} bytes, sha256 {2}" -f $archive, $size, $sha)
+  Log ("archive: {0} -- {1} bytes, sha256 {2}" -f $archive, $size, $sha)
   return [pscustomobject]@{ Archive = $archive; Sha256 = $sha; Size = $size }
 }
 

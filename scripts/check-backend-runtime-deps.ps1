@@ -9,7 +9,8 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)][string]$BackendDir,
-  [string]$Dumpbin = ""
+  [string]$Dumpbin = "",
+  [switch]$RequireCudaRuntime
 )
 $ErrorActionPreference = "Stop"
 
@@ -42,6 +43,35 @@ $backend = (Resolve-Path -LiteralPath $BackendDir).Path
 $dumpbinPath = Resolve-Dumpbin $Dumpbin
 Write-Host "backend dir: $backend"
 Write-Host "dumpbin: $dumpbinPath"
+
+# ---- Backend DLL composition check ------------------------------------------------
+foreach ($requiredBackendDll in @("ggml-vulkan.dll", "ggml-cuda.dll")) {
+  $p = Join-Path $backend $requiredBackendDll
+  if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+    throw "missing required backend DLL $requiredBackendDll in $backend"
+  }
+}
+foreach ($forbiddenDll in @("openvino.dll", "tbb12.dll")) {
+  $p = Join-Path $backend $forbiddenDll
+  if (Test-Path -LiteralPath $p -PathType Leaf) {
+    throw "forbidden DLL present in ${backend}: $forbiddenDll"
+  }
+}
+if ($RequireCudaRuntime) {
+  $cudaDir = Join-Path $backend "cuda"
+  if (-not (Test-Path -LiteralPath $cudaDir -PathType Container)) {
+    throw "missing CUDA runtime directory: $cudaDir"
+  }
+  foreach ($pattern in @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll")) {
+    $found = @(Get-ChildItem -LiteralPath $cudaDir -Filter $pattern -File -ErrorAction SilentlyContinue)
+    if (-not $found.Count) {
+      throw "missing CUDA runtime DLL matching $pattern in $cudaDir"
+    }
+  }
+  Write-Host "ggml-cuda.dll: bundled CUDA runtime OK ($cudaDir)"
+} else {
+  Write-Host "ggml-cuda.dll: system CUDA runtime mode"
+}
 
 # ---- CRT dependency check ---------------------------------------------------------
 $binaries = @()
