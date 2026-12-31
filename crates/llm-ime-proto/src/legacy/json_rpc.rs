@@ -181,6 +181,35 @@ pub fn parse_legacy_candidates_response(raw: &[u8]) -> Result<LegacyCandidatesRe
     }
 }
 
+pub fn validate_legacy_backend_response(raw: &[u8]) -> Result<(), ProtoError> {
+    if raw.starts_with(&LIM1_MAGIC) {
+        let root = decode_lim1_frame(raw)?;
+        if !matches!(root, MsgValue::Map(_)) {
+            return Err(ProtoError::LegacyWire("LIM1 response is not a map".into()));
+        }
+        if let Some(err_val) = root.find("error") {
+            let msg = msg_string(Some(err_val), "error")?;
+            if !msg.is_empty() {
+                return Err(ProtoError::BackendError(msg.to_owned()));
+            }
+        }
+        return Ok(());
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| ProtoError::InvalidJson(format!("response is not valid UTF-8: {e}")))?;
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| ProtoError::InvalidJson(e.to_string()))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| ProtoError::InvalidJson("response is not a JSON object".into()))?;
+    if let Some(err_val) = obj.get("error").and_then(|v| v.as_str())
+        && !err_val.is_empty()
+    {
+        return Err(ProtoError::BackendError(err_val.to_owned()));
+    }
+    Ok(())
+}
+
 fn push_json_escaped(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
@@ -202,27 +231,65 @@ fn push_json_escaped(out: &mut String, value: &str) {
     out.push('"');
 }
 
+/// Encodes a `LIM1` MessagePack request frame matching `apps/backend-cpp/src/protocol.cpp:30-40`:
+/// `"type"`, `"sessionId"`, `"keys"` + `"format": "packed"` + `"page": 1` + `"pageSize": limit`,
+/// and `"text"` + `"new"` + `"update"` + `"learn"`.
+pub fn encode_legacy_lim1_request(
+    req_type: &str,
+    session_id: &str,
+    keys: Option<(&str, usize)>,
+    commit: Option<(&str, bool, bool, bool)>,
+) -> Result<Vec<u8>, ProtoError> {
+    let mut members = Vec::with_capacity(6);
+    members.push(("type".to_owned(), MsgValue::String(req_type.to_owned())));
+    members.push((
+        "sessionId".to_owned(),
+        MsgValue::String(session_id.to_owned()),
+    ));
+    if let Some((k, page_size)) = keys {
+        members.push(("keys".to_owned(), MsgValue::String(k.to_owned())));
+        members.push(("format".to_owned(), MsgValue::String("packed".to_owned())));
+        members.push(("page".to_owned(), MsgValue::UInt(1)));
+        members.push(("pageSize".to_owned(), MsgValue::UInt(page_size as u64)));
+    }
+    if let Some((text, is_new, update, learn)) = commit {
+        members.push(("text".to_owned(), MsgValue::String(text.to_owned())));
+        members.push(("new".to_owned(), MsgValue::Bool(is_new)));
+        members.push(("update".to_owned(), MsgValue::Bool(update)));
+        members.push(("learn".to_owned(), MsgValue::Bool(learn)));
+    }
+    crate::legacy::lim1::encode_lim1_frame(&MsgValue::Map(members))
+}
+
+/// Encodes a line-delimited JSON fallback request matching `apps/backend-cpp/src/protocol.cpp:30-40`.
 pub fn encode_legacy_json_line(
     req_type: &str,
     session_id: &str,
-    keys: Option<&str>,
-    commit: Option<(&str, bool, bool)>,
+    keys: Option<(&str, usize)>,
+    commit: Option<(&str, bool, bool, bool)>,
 ) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::from("{\"type\":");
     push_json_escaped(&mut out, req_type);
     out.push_str(",\"sessionId\":");
     push_json_escaped(&mut out, session_id);
-    if let Some(k) = keys {
+    if let Some((k, page_size)) = keys {
         out.push_str(",\"keys\":");
         push_json_escaped(&mut out, k);
+        if page_size > 0 {
+            let _ = write!(out, ",\"page\":1,\"pageSize\":{page_size}");
+        }
     }
-    if let Some((text, is_new, update)) = commit {
+    if let Some((text, is_new, update, learn)) = commit {
         out.push_str(",\"text\":");
         push_json_escaped(&mut out, text);
-        out.push_str(",\"isNew\":");
+        out.push_str(",\"new\":");
         out.push_str(if is_new { "true" } else { "false" });
         out.push_str(",\"update\":");
         out.push_str(if update { "true" } else { "false" });
+        out.push_str(",\"learn\":");
+        out.push_str(if learn { "true" } else { "false" });
     }
     out.push_str("}\n");
     out
@@ -231,7 +298,7 @@ pub fn encode_legacy_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::legacy::{MsgValue, encode_lim1_frame};
+    use crate::legacy::{MsgValue, decode_lim1_frame, encode_lim1_frame};
 
     #[test]
     fn parses_lim1_packed_cand_response() {
@@ -317,12 +384,35 @@ mod tests {
     }
 
     #[test]
-    fn encode_legacy_json_line_escapes_control_characters() {
+    fn encode_legacy_lim1_and_json_match_cpp_backend_wire_fields() {
+        let cand_frame =
+            encode_legacy_lim1_request("candidates", "tsf-1", Some(("nihao", 512)), None).unwrap();
+        let cand_msg = decode_lim1_frame(&cand_frame).unwrap();
+        assert_eq!(cand_msg.find("type"), Some(&MsgValue::String("candidates".into())));
+        assert_eq!(cand_msg.find("sessionId"), Some(&MsgValue::String("tsf-1".into())));
+        assert_eq!(cand_msg.find("keys"), Some(&MsgValue::String("nihao".into())));
+        assert_eq!(cand_msg.find("format"), Some(&MsgValue::String("packed".into())));
+        assert_eq!(cand_msg.find("page"), Some(&MsgValue::UInt(1)));
+        assert_eq!(cand_msg.find("pageSize"), Some(&MsgValue::UInt(512)));
+        assert!(cand_msg.find("limit").is_none());
+
+        let commit_frame =
+            encode_legacy_lim1_request("commit", "tsf-1", None, Some(("你好", false, true, true)))
+                .unwrap();
+        let commit_msg = decode_lim1_frame(&commit_frame).unwrap();
+        assert_eq!(commit_msg.find("type"), Some(&MsgValue::String("commit".into())));
+        assert_eq!(commit_msg.find("sessionId"), Some(&MsgValue::String("tsf-1".into())));
+        assert_eq!(commit_msg.find("text"), Some(&MsgValue::String("你好".into())));
+        assert_eq!(commit_msg.find("new"), Some(&MsgValue::Bool(false)));
+        assert!(commit_msg.find("isNew").is_none());
+        assert_eq!(commit_msg.find("update"), Some(&MsgValue::Bool(true)));
+        assert_eq!(commit_msg.find("learn"), Some(&MsgValue::Bool(true)));
+
         let line = encode_legacy_json_line(
             "commit",
             "sess\x01\"1",
-            Some("ni\x07hao"),
-            Some(("a\x1fb\n", true, false)),
+            Some(("ni\x07hao", 36)),
+            Some(("a\x1fb\n", false, true, false)),
         );
         assert!(line.ends_with('\n'));
         let trimmed = line.trim_end_matches('\n');
@@ -335,8 +425,19 @@ mod tests {
         assert_eq!(parsed["type"], "commit");
         assert_eq!(parsed["sessionId"], "sess\x01\"1");
         assert_eq!(parsed["keys"], "ni\x07hao");
+        assert_eq!(parsed["page"], 1);
+        assert_eq!(parsed["pageSize"], 36);
+        assert!(parsed.get("limit").is_none());
         assert_eq!(parsed["text"], "a\x1fb\n");
-        assert_eq!(parsed["isNew"], true);
-        assert_eq!(parsed["update"], false);
+        assert_eq!(parsed["new"], false);
+        assert!(parsed.get("isNew").is_none());
+        assert_eq!(parsed["update"], true);
+        assert_eq!(parsed["learn"], false);
+
+        assert!(validate_legacy_backend_response(br#"{"ok":true}"#).is_ok());
+        assert_eq!(
+            validate_legacy_backend_response(br#"{"error":"bad"}"#),
+            Err(ProtoError::BackendError("bad".into()))
+        );
     }
 }

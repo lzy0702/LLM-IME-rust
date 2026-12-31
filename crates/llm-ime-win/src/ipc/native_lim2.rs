@@ -221,7 +221,7 @@ pub fn connect_overlapped_pipe(
     Ok(OwnedHandle::new(handle))
 }
 
-fn wire_to_candidates(
+pub(crate) fn wire_to_candidates(
     keys: &str,
     items: Vec<llm_ime_proto::WireCandidate>,
 ) -> Vec<Candidate> {
@@ -321,6 +321,12 @@ pub fn run_lim2_connection(ctx: &mut Lim2SessionContext<'_>) -> Result<(), Disco
         Err(_) => return Err(DisconnectReason::Io),
     }
 
+    let base_read_cancels = ctx
+        .metrics
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .read_cancel_io_ex_count;
+
     let wait_handles = [
         reader.event(),
         ctx.queue_event.raw(),
@@ -328,6 +334,10 @@ pub fn run_lim2_connection(ctx: &mut Lim2SessionContext<'_>) -> Result<(), Disco
     ];
 
     loop {
+        record_metric(ctx.metrics, |m| {
+            m.read_cancel_io_ex_count =
+                base_read_cancels.saturating_add(reader.cancel_io_ex_count());
+        });
         if ctx.shutdown.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -335,7 +345,13 @@ pub fn run_lim2_connection(ctx: &mut Lim2SessionContext<'_>) -> Result<(), Disco
         // Ensure the resident read is always armed.
         if !reader.is_pending() {
             match reader.start_read(0, PIPE_IO_BUF_SIZE) {
-                Ok(Some(0)) => return Err(DisconnectReason::Io),
+                Ok(Some(0)) => {
+                    record_metric(ctx.metrics, |m| {
+                        m.read_cancel_io_ex_count =
+                            base_read_cancels.saturating_add(reader.cancel_io_ex_count());
+                    });
+                    return Err(DisconnectReason::Io);
+                }
                 Ok(Some(n)) => {
                     process_read_bytes(
                         ctx,
@@ -349,11 +365,21 @@ pub fn run_lim2_connection(ctx: &mut Lim2SessionContext<'_>) -> Result<(), Disco
                     continue;
                 }
                 Ok(None) => {}
-                Err(_) => return Err(DisconnectReason::Io),
+                Err(_) => {
+                    record_metric(ctx.metrics, |m| {
+                        m.read_cancel_io_ex_count =
+                            base_read_cancels.saturating_add(reader.cancel_io_ex_count());
+                    });
+                    return Err(DisconnectReason::Io);
+                }
             }
         }
 
         let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, 1000) };
+        record_metric(ctx.metrics, |m| {
+            m.read_cancel_io_ex_count =
+                base_read_cancels.saturating_add(reader.cancel_io_ex_count());
+        });
         match wait.0 {
             x if x == WAIT_OBJECT_0.0 => {
                 // Read completed.

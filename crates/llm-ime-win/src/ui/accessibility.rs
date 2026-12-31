@@ -540,9 +540,12 @@ impl CandidateAccessibilityRoot {
         }
     }
 
+    pub fn is_destroyed(&self) -> bool {
+        self.state.read().map(|g| g.destroyed).unwrap_or(true)
+    }
+
     fn ensure_alive(&self) -> Result<()> {
-        let destroyed = self.state.read().map(|g| g.destroyed).unwrap_or(true);
-        if destroyed {
+        if self.is_destroyed() {
             Err(element_not_available())
         } else {
             Ok(())

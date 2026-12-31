@@ -323,7 +323,7 @@ impl InputStateMachine {
             }
             return self.commit_raw(Some(VK_SPACE));
         }
-        if (b'1' as u16..=b'9' as u16).contains(&key.0) {
+        if (b'1' as u16..=b'9' as u16).contains(&key.0) && !modifiers.shift {
             let index = self.page_start + (key.0 - b'1' as u16) as usize;
             if self.has_fresh_candidates()
                 && index < self.candidates.len()

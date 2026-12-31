@@ -159,6 +159,64 @@ pub fn admin_page_url_from_discovery(bytes: Option<&[u8]>) -> String {
     url
 }
 
+pub const FALLBACK_SERVER_HOST: &str = "127.0.0.1";
+pub const FALLBACK_SERVER_PORT: u16 = 40001;
+
+fn is_valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host
+            .chars()
+            .any(|ch| (ch as u32) <= 0x20 || ch as u32 == 0x7f || ch == '/' || ch == '\\')
+}
+
+fn parse_host_port_from_url(url: &str) -> Option<(String, u16)> {
+    if !is_valid_web_url(url) {
+        return None;
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if !is_valid_host(host) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Resolves `(host, port)` from `runtime/server.json`, falling back to `127.0.0.1:40001`.
+pub fn server_host_port_from_discovery(bytes: Option<&[u8]>) -> (String, u16) {
+    let Some(bytes) = bytes else {
+        return (FALLBACK_SERVER_HOST.to_string(), FALLBACK_SERVER_PORT);
+    };
+    let Ok(discovery) = ServerDiscovery::parse_bytes(bytes) else {
+        return (FALLBACK_SERVER_HOST.to_string(), FALLBACK_SERVER_PORT);
+    };
+    let explicit_host = discovery.host.filter(|h| is_valid_host(h));
+    let explicit_port = discovery.port.filter(|&p| p > 0);
+    if let (Some(host), Some(port)) = (explicit_host.clone(), explicit_port) {
+        return (host, port);
+    }
+    if let Some(url) = discovery.url.as_deref()
+        && let Some((u_host, u_port)) = parse_host_port_from_url(url)
+    {
+        return (
+            explicit_host.unwrap_or(u_host),
+            explicit_port.unwrap_or(u_port),
+        );
+    }
+    (
+        explicit_host.unwrap_or_else(|| FALLBACK_SERVER_HOST.to_string()),
+        explicit_port.unwrap_or(FALLBACK_SERVER_PORT),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +312,28 @@ mod tests {
         assert_eq!(
             admin_page_url_from_discovery(Some(long_url.as_bytes())),
             FALLBACK_ADMIN_URL
+        );
+    }
+
+    #[test]
+    fn server_host_port_from_discovery_resolves_explicit_url_and_fallback() {
+        assert_eq!(
+            server_host_port_from_discovery(None),
+            ("127.0.0.1".into(), 40001)
+        );
+        assert_eq!(
+            server_host_port_from_discovery(Some(
+                br#"{"host":"127.0.0.1","port":45123,"url":"http://127.0.0.1:45123"}"#
+            )),
+            ("127.0.0.1".into(), 45123)
+        );
+        assert_eq!(
+            server_host_port_from_discovery(Some(br#"{"url":"http://localhost:49000/admin"}"#)),
+            ("localhost".into(), 49000)
+        );
+        assert_eq!(
+            server_host_port_from_discovery(Some(br#"{"port":0}"#)),
+            ("127.0.0.1".into(), 40001)
         );
     }
 }

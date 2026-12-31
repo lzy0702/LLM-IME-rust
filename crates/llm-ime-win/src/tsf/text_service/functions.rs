@@ -1,31 +1,149 @@
 use llm_ime_fe_core::{
-    build_language_bar_text, build_language_bar_tooltip, CandidateLayoutMode, MenuCommand,
+    BackendUiState, CandidateLayoutMode, MenuCommand, build_language_bar_menu,
+    build_language_bar_text, build_language_bar_tooltip,
 };
-use llm_ime_proto::{CharsetMode, PunctStyle};
-use windows::Win32::Foundation::{
-    E_INVALIDARG, E_NOINTERFACE, E_POINTER, HWND, POINT, RECT,
-};
+use llm_ime_proto::{CharsetMode, FrontendSettingsPatch, PunctStyle};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, HWND, POINT, RECT};
 use windows::Win32::System::Ole::CONNECT_E_ADVISELIMIT;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::TextServices::{
     GUID_LBI_INPUTMODE, IEnumTfDisplayAttributeInfo, ITfDisplayAttributeInfo,
     ITfDisplayAttributeProvider_Impl, ITfFnConfigure, ITfFnConfigure_Impl,
-    ITfFnGetPreferredTouchKeyboardLayout, ITfFnGetPreferredTouchKeyboardLayout_Impl,
+    ITfFnGetPreferredTouchKeyboardLayout, ITfFnGetPreferredTouchKeyboardLayout_Impl, ITfFunction,
     ITfFunctionProvider_Impl, ITfFunction_Impl, ITfLangBarItemButton_Impl, ITfLangBarItemSink,
     ITfLangBarItemSink_Impl, ITfLangBarItem_Impl, ITfMenu, ITfSource_Impl, TF_LANGBARITEMINFO,
-    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_BTN_MENU, TfLBIClick, TKBLayoutType, TKBLT_OPTIMIZED,
+    TF_LBI_CLK_LEFT, TF_LBI_CLK_RIGHT, TF_LBI_STATUS_HIDDEN, TF_LBI_STYLE_BTN_BUTTON,
+    TF_LBI_STYLE_BTN_MENU, TKBLT_OPTIMIZED, TKBLayoutType, TfLBIClick,
 };
-use windows::Win32::UI::WindowsAndMessaging::HICON;
-use windows_core::{BOOL, BSTR, Error, GUID, IUnknown, IUnknownImpl, Interface, Result};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, HICON, HMENU, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, TPM_HORPOSANIMATION, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx,
+};
+use windows_core::{
+    BOOL, BSTR, Error, GUID, HSTRING, IUnknown, IUnknownImpl, Interface, PCWSTR, Result,
+};
 
 use crate::com_try;
+use crate::system::backend_launcher::{launch_backend_process, open_admin_page};
 use crate::tsf::display_attribute::{create_display_attribute_enum, create_display_attribute_info};
 use crate::tsf::guids::{
-    GUID_FUNCTION_PROVIDER, GUID_TEXT_SERVICE_CLSID, LANGID_ZH_CN, TEXT_SERVICE_DESCRIPTION,
+    GUID_FUNCTION_PROVIDER, GUID_PROFILE, GUID_TEXT_SERVICE_CLSID, LANGID_ZH_CN,
+    TEXT_SERVICE_DESCRIPTION,
 };
-use crate::tsf::text_service::{TextService_Impl, TF_INVALID_COOKIE};
+use crate::tsf::text_service::{TF_INVALID_COOKIE, TextService_Impl};
 use crate::ui::language_bar::{
-    create_mode_hicon, menu_command_from_id, populate_language_bar_menu, LANGBAR_SOURCE_COOKIE,
+    LANGBAR_SOURCE_COOKIE, create_mode_hicon, menu_command_from_id, populate_language_bar_menu,
 };
+
+struct PopupMenuGuard(HMENU);
+
+impl Drop for PopupMenuGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DestroyMenu(self.0);
+            }
+        }
+    }
+}
+
+impl TextService_Impl {
+    fn apply_menu_punct(&self, style: PunctStyle) -> Result<()> {
+        self.input.get()?.borrow_mut().set_punct_style(style);
+        {
+            let mut ui = self.ui.get()?.borrow_mut();
+            ui.langbar_state.punct_style = style;
+            ui.settings.punct_style = style;
+        }
+        {
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_ref() {
+                w.patch_settings(FrontendSettingsPatch {
+                    punct_style: Some(style),
+                    ..Default::default()
+                });
+            }
+        }
+        self.notify_langbar_sink();
+        Ok(())
+    }
+
+    fn apply_menu_charset(&self, charset: CharsetMode) -> Result<()> {
+        {
+            let mut ui = self.ui.get()?.borrow_mut();
+            ui.langbar_state.charset = charset;
+            ui.settings.charset = charset;
+        }
+        {
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_ref() {
+                w.patch_settings(FrontendSettingsPatch {
+                    charset: Some(charset),
+                    ..Default::default()
+                });
+            }
+        }
+        self.notify_langbar_sink();
+        Ok(())
+    }
+
+    fn show_popup_menu(&self, pt: POINT) -> Result<()> {
+        let (state, settings, layout_mode) = {
+            let ui = self.ui.get()?.borrow();
+            let mode = if ui.langbar_state.vertical {
+                CandidateLayoutMode::Vertical
+            } else {
+                CandidateLayoutMode::Horizontal
+            };
+            (ui.langbar_state, ui.settings.clone(), mode)
+        };
+
+        let entries = build_language_bar_menu(&state, &settings, layout_mode);
+        let hmenu = unsafe { CreatePopupMenu() }?;
+        let menu_guard = PopupMenuGuard(hmenu);
+
+        for entry in entries {
+            if entry.separator {
+                unsafe { AppendMenuW(menu_guard.0, MF_SEPARATOR, 0, PCWSTR::null()) }?;
+                continue;
+            }
+            let Some(cmd) = entry.command else {
+                continue;
+            };
+            let mut flags = MF_STRING;
+            if entry.checked {
+                flags |= MF_CHECKED;
+            }
+            let wide = HSTRING::from(entry.text);
+            unsafe { AppendMenuW(menu_guard.0, flags, cmd.id() as usize, &wide) }?;
+        }
+
+        let mut owner = unsafe { GetFocus() };
+        if owner.is_invalid() {
+            owner = unsafe { GetForegroundWindow() };
+        }
+        if owner.is_invalid() {
+            owner = self
+                .tsf
+                .get()
+                .ok()
+                .and_then(|c| c.borrow().msg_hwnd)
+                .unwrap_or_default();
+        }
+        if owner.is_invalid() {
+            return Ok(());
+        }
+
+        let flags = (TPM_NONOTIFY | TPM_RETURNCMD | TPM_HORPOSANIMATION).0;
+        let selected = unsafe { TrackPopupMenuEx(menu_guard.0, flags, pt.x, pt.y, owner, None) };
+        drop(menu_guard);
+
+        if selected.0 != 0 {
+            self.OnMenuSelect(selected.0 as u32)?;
+        }
+        Ok(())
+    }
+}
 
 impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
     fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
@@ -45,12 +163,14 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
 
 impl ITfFunctionProvider_Impl for TextService_Impl {
     fn GetType(&self) -> Result<GUID> {
-        Ok(GUID_FUNCTION_PROVIDER)
+        com_try!(Ok(GUID_FUNCTION_PROVIDER))
     }
 
     fn GetDescription(&self) -> Result<BSTR> {
-        let wide = llm_ime_proto::utf8_to_wide_strict(TEXT_SERVICE_DESCRIPTION);
-        Ok(BSTR::from_wide(&wide))
+        com_try!({
+            let wide = llm_ime_proto::utf8_to_wide_strict(TEXT_SERVICE_DESCRIPTION);
+            Ok(BSTR::from_wide(&wide))
+        })
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -60,11 +180,12 @@ impl ITfFunctionProvider_Impl for TextService_Impl {
                 return Err(Error::from_hresult(E_POINTER));
             }
             let group = unsafe { *rguid };
-            if group != GUID_FUNCTION_PROVIDER {
-                return Err(Error::from_hresult(E_INVALIDARG));
+            // Accept both GUID_FUNCTION_PROVIDER and GUID_NULL (used by Win11 Settings -> IME Options).
+            if group != GUID_FUNCTION_PROVIDER && group != GUID::zeroed() {
+                return Err(Error::from_hresult(E_NOINTERFACE));
             }
             let target = unsafe { *riid };
-            if target == ITfFnConfigure::IID {
+            if target == ITfFnConfigure::IID || target == ITfFunction::IID {
                 let obj: ITfFnConfigure = self.to_interface();
                 Ok(obj.cast()?)
             } else if target == ITfFnGetPreferredTouchKeyboardLayout::IID {
@@ -82,14 +203,30 @@ impl ITfFunctionProvider_Impl for TextService_Impl {
 // resolves to `ITfFnConfigure`'s vtable.
 impl ITfFunction_Impl for TextService_Impl {
     fn GetDisplayName(&self) -> Result<BSTR> {
-        let wide = llm_ime_proto::utf8_to_wide_strict(TEXT_SERVICE_DESCRIPTION);
-        Ok(BSTR::from_wide(&wide))
+        com_try!({
+            let wide = llm_ime_proto::utf8_to_wide_strict(TEXT_SERVICE_DESCRIPTION);
+            Ok(BSTR::from_wide(&wide))
+        })
     }
 }
 
 impl ITfFnConfigure_Impl for TextService_Impl {
-    fn Show(&self, _hwndparent: HWND, _langid: u16, _rguidprofile: *const GUID) -> Result<()> {
-        Ok(())
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    fn Show(&self, _hwndparent: HWND, langid: u16, rguidprofile: *const GUID) -> Result<()> {
+        com_try!({
+            if rguidprofile.is_null() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            if langid != LANGID_ZH_CN || unsafe { *rguidprofile } != GUID_PROFILE {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            let hr = open_admin_page();
+            if hr.is_err() {
+                Err(Error::from_hresult(hr))
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -124,7 +261,7 @@ impl ITfLangBarItem_Impl for TextService_Impl {
                 clsidService: GUID_TEXT_SERVICE_CLSID,
                 guidItem: GUID_LBI_INPUTMODE,
                 dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_MENU,
-                ulSort: 0,
+                ulSort: 1,
                 szDescription: [0; 32],
             };
             let wide: Vec<u16> = TEXT_SERVICE_DESCRIPTION.encode_utf16().collect();
@@ -136,11 +273,22 @@ impl ITfLangBarItem_Impl for TextService_Impl {
     }
 
     fn GetStatus(&self) -> Result<u32> {
-        Ok(0)
+        com_try!(Ok(self.langbar_status.get()?.get()))
     }
 
-    fn Show(&self, _fshow: BOOL) -> Result<()> {
-        Ok(())
+    fn Show(&self, fshow: BOOL) -> Result<()> {
+        com_try!({
+            let cell = self.langbar_status.get()?;
+            let mut status = cell.get();
+            if fshow.as_bool() {
+                status &= !TF_LBI_STATUS_HIDDEN;
+            } else {
+                status |= TF_LBI_STATUS_HIDDEN;
+            }
+            cell.set(status);
+            self.notify_langbar_sink();
+            Ok(())
+        })
     }
 
     fn GetTooltipString(&self) -> Result<BSTR> {
@@ -154,10 +302,12 @@ impl ITfLangBarItem_Impl for TextService_Impl {
 }
 
 impl ITfLangBarItemButton_Impl for TextService_Impl {
-    fn OnClick(&self, click: TfLBIClick, _pt: &POINT, _prcarea: *const RECT) -> Result<()> {
+    fn OnClick(&self, click: TfLBIClick, pt: &POINT, _prcarea: *const RECT) -> Result<()> {
         com_try!({
-            if click == windows::Win32::UI::TextServices::TF_LBI_CLK_LEFT {
+            if click == TF_LBI_CLK_LEFT {
                 self.toggle_ascii_mode();
+            } else if click == TF_LBI_CLK_RIGHT {
+                self.show_popup_menu(*pt)?;
             }
             Ok(())
         })
@@ -191,62 +341,58 @@ impl ITfLangBarItemButton_Impl for TextService_Impl {
                     self.toggle_ascii_mode();
                 }
                 MenuCommand::PunctFull => {
-                    {
-                        let mut ui = self.ui.get()?.borrow_mut();
-                        ui.langbar_state.punct_style = PunctStyle::Full;
-                        ui.settings.punct_style = PunctStyle::Full;
-                    }
-                    self.notify_langbar_sink();
+                    self.apply_menu_punct(PunctStyle::Full)?;
                 }
                 MenuCommand::PunctHalf => {
-                    {
-                        let mut ui = self.ui.get()?.borrow_mut();
-                        ui.langbar_state.punct_style = PunctStyle::Half;
-                        ui.settings.punct_style = PunctStyle::Half;
-                    }
-                    self.notify_langbar_sink();
+                    self.apply_menu_punct(PunctStyle::Half)?;
                 }
                 MenuCommand::PunctAuto => {
-                    {
-                        let mut ui = self.ui.get()?.borrow_mut();
-                        ui.langbar_state.punct_style = PunctStyle::Auto;
-                        ui.settings.punct_style = PunctStyle::Auto;
-                    }
-                    self.notify_langbar_sink();
+                    self.apply_menu_punct(PunctStyle::Auto)?;
                 }
                 MenuCommand::CharsetOff => {
-                    {
-                        let mut ui = self.ui.get()?.borrow_mut();
-                        ui.langbar_state.charset = CharsetMode::Off;
-                        ui.settings.charset = CharsetMode::Off;
-                    }
-                    self.notify_langbar_sink();
+                    self.apply_menu_charset(CharsetMode::Off)?;
                 }
                 MenuCommand::CharsetSimplified => {
-                    {
-                        let mut ui = self.ui.get()?.borrow_mut();
-                        ui.langbar_state.charset = CharsetMode::Simplified;
-                        ui.settings.charset = CharsetMode::Simplified;
-                    }
-                    self.notify_langbar_sink();
+                    self.apply_menu_charset(CharsetMode::Simplified)?;
                 }
                 MenuCommand::CharsetTraditional => {
-                    {
-                        let mut ui = self.ui.get()?.borrow_mut();
-                        ui.langbar_state.charset = CharsetMode::Traditional;
-                        ui.settings.charset = CharsetMode::Traditional;
-                    }
-                    self.notify_langbar_sink();
+                    self.apply_menu_charset(CharsetMode::Traditional)?;
                 }
                 MenuCommand::ToggleLayout => {
-                    {
+                    let mode = {
                         let mut ui = self.ui.get()?.borrow_mut();
                         ui.langbar_state.vertical = !ui.langbar_state.vertical;
+                        if ui.langbar_state.vertical {
+                            CandidateLayoutMode::Vertical
+                        } else {
+                            CandidateLayoutMode::Horizontal
+                        }
+                    };
+                    if let Ok(cw) = self.candidate_window.get() {
+                        cw.set_layout_mode(mode);
+                    }
+                    self.update_candidate_ui(false);
+                    self.notify_langbar_sink();
+                }
+                MenuCommand::StartBackend => {
+                    {
+                        let mut ui = self.ui.get()?.borrow_mut();
+                        ui.langbar_state.backend = BackendUiState::Starting;
+                    }
+                    let _ = launch_backend_process();
+                    {
+                        let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(w) = guard.as_ref() {
+                            w.warmup();
+                        }
                     }
                     self.notify_langbar_sink();
                 }
-                MenuCommand::StartBackend | MenuCommand::OpenSettings => {
-                    // Handled by Task 13 backend launcher / admin page integration.
+                MenuCommand::OpenSettings => {
+                    let hr = open_admin_page();
+                    if hr.is_err() {
+                        return Err(Error::from_hresult(hr));
+                    }
                 }
             }
             Ok(())
@@ -302,7 +448,9 @@ impl ITfSource_Impl for TextService_Impl {
             let cur = self.langbar_sink_cookie.get()?.get();
             if cur == dwcookie && dwcookie == LANGBAR_SOURCE_COOKIE {
                 self.langbar_sink_cookie.get()?.set(TF_INVALID_COOKIE);
-                self.tsf.get()?.borrow_mut().langbar_item_sink = None;
+                // Drop `RefMut` borrow BEFORE releasing the COM `ITfLangBarItemSink` reference.
+                let old_sink = { self.tsf.get()?.borrow_mut().langbar_item_sink.take() };
+                drop(old_sink);
                 Ok(())
             } else {
                 Err(Error::from_hresult(E_INVALIDARG))

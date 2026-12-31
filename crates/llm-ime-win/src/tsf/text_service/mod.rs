@@ -7,11 +7,16 @@ pub mod lifecycle;
 pub mod msg_window;
 
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use llm_ime_fe_core::{
-    FrontendSettings, InputStateMachine, KeyAction, KeyDecision, KeyModifiers, LanguageBarState,
-    RectI, query_advanced_special_candidates,
+    BackendUiState, CandidateLayoutMode, CandidateWindowContent, CandidateWindowItem,
+    CandidateWindowStatus, FrontendSettings, InputStateMachine, KeyAction, KeyDecision,
+    KeyModifiers, LanguageBarState, MAX_CANDIDATES, RectI, SpecialInputMode, VK_RETURN,
+    query_advanced_special_candidates, should_preserve_candidate_window,
 };
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::TextServices::{
@@ -19,17 +24,22 @@ use windows::Win32::UI::TextServices::{
     ITfFnConfigure, ITfFnGetPreferredTouchKeyboardLayout, ITfFunctionProvider, ITfKeyEventSink,
     ITfLangBarItemButton, ITfLangBarItemSink, ITfSource, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfTextLayoutSink,
-    ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink,
+    ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink, ITfUIElement, ITfUIElementMgr,
+    TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_TEXT, TF_LBI_TOOLTIP,
 };
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-use windows_core::{implement, Error, IUnknownImpl, InRef, Result};
+use windows_core::{BOOL, ComObject, Error, IUnknown, IUnknownImpl, InRef, Interface, Result, implement};
 
 use crate::com_try;
 use crate::dll_state::ModuleRefGuard;
 use crate::ipc::{BackendWorker, WorkerEvent};
 use crate::sta_cell::StaCell;
-use crate::tsf::composition::CompositionController;
+use crate::system::diagnostics::remove_crash_dump_handler;
+use crate::system::runtime_paths::{default_session_pipe_path, normalize_pipe_name};
+use crate::tsf::composition::{CompositionController, CompositionOpResult, CompositionWriteState};
+use crate::ui::CandidateWindow;
 use crate::ui::caret_position::resolve_caret_rect;
+use crate::ui::uiless_element::CandidateUiElement;
 
 /// Async layout-reposition message posted from `ITfTextLayoutSink::OnLayoutChange`
 /// and handled on the STA message window.
@@ -57,11 +67,9 @@ pub(crate) struct PreviewCacheEntry {
 pub(crate) struct UiState {
     pub langbar_state: LanguageBarState,
     pub settings: FrontendSettings,
-    pub preserve_input_across_context_change: bool,
     pub pending_select: Option<PendingSelect>,
     pub last_preview: Option<PreviewCacheEntry>,
     pub pending_layout_update: bool,
-    #[allow(dead_code)]
     pub candidate_hwnd: Option<HWND>,
     pub last_caret_rect: Option<RectI>,
 }
@@ -70,9 +78,12 @@ pub(crate) struct UiState {
 pub(crate) struct TsfHandles {
     pub thread_mgr: Option<ITfThreadMgr>,
     pub focused_context: Option<ITfContext>,
+    pub candidate_context: Option<ITfContext>,
     pub text_layout_context: Option<ITfContext>,
     pub msg_hwnd: Option<HWND>,
     pub langbar_item_sink: Option<ITfLangBarItemSink>,
+    pub ui_element_mgr: Option<ITfUIElementMgr>,
+    pub candidate_ui_element: Option<ComObject<CandidateUiElement>>,
 }
 
 /// 14-interface TSF Text Service implementing `ITfTextInputProcessorEx` with
@@ -103,6 +114,8 @@ pub(crate) struct TsfHandles {
     Agile = false
 )]
 pub struct TextService {
+    pub(crate) pipe_path: String,
+
     // Orthogonal scalar cells (never hold RefCell borrows across external calls).
     pub(crate) active: StaCell<Cell<bool>>,
     pub(crate) client_id: StaCell<Cell<u32>>,
@@ -119,14 +132,25 @@ pub struct TextService {
     pub(crate) has_original_conversion_mode: StaCell<Cell<bool>>,
     pub(crate) keyboard_disabled: StaCell<Cell<bool>>,
     pub(crate) shift_combo_used: StaCell<Cell<bool>>,
-    #[allow(dead_code)]
-    pub(crate) langbar_enabled: StaCell<Cell<bool>>,
+    pub(crate) langbar_status: StaCell<Cell<u32>>,
+    pub(crate) function_provider_advised: StaCell<Cell<bool>>,
+    pub(crate) uiless_active: StaCell<Cell<bool>>,
+    pub(crate) candidate_ui_element_id: StaCell<Cell<u32>>,
+
+    // Weak-style STA bridge for CandidateWindow & CandidateUiElement callbacks
+    // (zero strong COM cycle; cleared to null on Deactivate and Drop).
+    pub(crate) callback_bridge: Arc<StaCell<Cell<*const TextService_Impl>>>,
+    pub(crate) candidate_window: StaCell<Rc<CandidateWindow>>,
 
     // Orthogonal RefCells for micro-borrow discipline.
     pub(crate) input: StaCell<RefCell<InputStateMachine>>,
     pub(crate) composition: StaCell<RefCell<CompositionController>>,
     pub(crate) ui: StaCell<RefCell<UiState>>,
     pub(crate) tsf: StaCell<RefCell<TsfHandles>>,
+
+    // Cross-thread safe cleanup trackers for Drop without prior Deactivate().
+    pub(crate) msg_hwnd_raw: AtomicIsize,
+    pub(crate) crash_handler_installed: AtomicBool,
 
     // `worker` MUST be declared before `_module_ref` and outside `StaCell` so its
     // `Drop` ALWAYS joins the worker thread even if final `Release()` runs on a
@@ -137,11 +161,23 @@ pub struct TextService {
 
 impl TextService {
     pub fn new() -> Self {
-        let ui = UiState {
-            preserve_input_across_context_change: true,
-            ..UiState::default()
-        };
+        Self::with_pipe_path(default_session_pipe_path())
+    }
+
+    pub fn with_pipe_path(pipe_path: impl Into<String>) -> Self {
+        let pipe_path = normalize_pipe_name(&pipe_path.into());
+        let vertical_env = std::env::var("LLM_IME_CANDIDATE_LAYOUT")
+            .ok()
+            .is_some_and(|v| v == "vertical");
+        let cand_win = CandidateWindow::new();
+        if vertical_env {
+            cand_win.set_layout_mode(CandidateLayoutMode::Vertical);
+        }
+        let mut ui = UiState::default();
+        ui.langbar_state.vertical = vertical_env;
+
         Self {
+            pipe_path,
             active: StaCell::new(Cell::new(false)),
             client_id: StaCell::new(Cell::new(0)),
             activate_flags: StaCell::new(Cell::new(0)),
@@ -157,14 +193,25 @@ impl TextService {
             has_original_conversion_mode: StaCell::new(Cell::new(false)),
             keyboard_disabled: StaCell::new(Cell::new(false)),
             shift_combo_used: StaCell::new(Cell::new(false)),
-            langbar_enabled: StaCell::new(Cell::new(true)),
+            langbar_status: StaCell::new(Cell::new(0)),
+            function_provider_advised: StaCell::new(Cell::new(false)),
+            uiless_active: StaCell::new(Cell::new(false)),
+            candidate_ui_element_id: StaCell::new(Cell::new(0)),
+            callback_bridge: Arc::new(StaCell::new(Cell::new(std::ptr::null()))),
+            candidate_window: StaCell::new(Rc::new(cand_win)),
             input: StaCell::new(RefCell::new(InputStateMachine::new())),
             composition: StaCell::new(RefCell::new(CompositionController::new(None))),
             ui: StaCell::new(RefCell::new(ui)),
             tsf: StaCell::new(RefCell::new(TsfHandles::default())),
+            msg_hwnd_raw: AtomicIsize::new(0),
+            crash_handler_installed: AtomicBool::new(false),
             worker: Mutex::new(None),
             _module_ref: ModuleRefGuard::new(),
         }
+    }
+
+    pub fn pipe_path(&self) -> &str {
+        &self.pipe_path
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -214,16 +261,20 @@ impl TextService {
                 ..
             } => {
                 let mut merged = candidates.clone();
-                let special = query_advanced_special_candidates(
-                    input.special_mode(),
-                    keys,
-                    input.page_size(),
-                );
-                if !special.is_empty() && merged.is_empty() {
-                    merged = special;
+                if input.special_mode() != SpecialInputMode::None && merged.is_empty() {
+                    let query = if keys.len() > 1 { &keys[1..] } else { "" };
+                    let special = query_advanced_special_candidates(
+                        input.special_mode(),
+                        query,
+                        keys.len(),
+                    );
+                    if !special.is_empty() {
+                        merged = special;
+                    }
                 }
-                input.set_punct_style(*punct_style);
-                input.apply_candidates(*generation, keys, &merged);
+                if input.apply_candidates(*generation, keys, &merged) {
+                    input.set_punct_style(*punct_style);
+                }
             }
             WorkerEvent::Offline { generation, keys } => {
                 let _ = input.set_offline(*generation, keys);
@@ -242,20 +293,36 @@ impl TextService {
         event: WorkerEvent,
     ) {
         let mut replay_pending: Option<PendingSelect> = None;
+        let mut notify_langbar = false;
+        let mut refresh_cand_ui = false;
+        let mut updated_font_size: Option<f32> = None;
 
         match &event {
-            WorkerEvent::CandidatesReady { generation, .. } => {
+            WorkerEvent::CandidatesReady {
+                generation,
+                punct_style,
+                ..
+            } => {
                 if let Ok(cell) = self.input.get() {
                     let mut input = cell.borrow_mut();
+                    let before_gen = input.generation();
                     Self::apply_event_to_input(&mut input, &event);
+                    refresh_cand_ui = input.generation() != before_gen;
                 }
                 if let Ok(ui_cell) = self.ui.get() {
                     let mut ui = ui_cell.borrow_mut();
+                    if ui.langbar_state.backend != BackendUiState::Online {
+                        ui.langbar_state.backend = BackendUiState::Online;
+                        notify_langbar = true;
+                    }
+                    if ui.langbar_state.punct_style != *punct_style {
+                        ui.langbar_state.punct_style = *punct_style;
+                        notify_langbar = true;
+                    }
                     if ui
                         .pending_select
                         .as_ref()
-                        .map(|p| p.generation == *generation)
-                        .unwrap_or(false)
+                        .is_some_and(|p| p.generation == *generation)
                     {
                         replay_pending = ui.pending_select.take();
                     }
@@ -265,14 +332,18 @@ impl TextService {
                 if let Ok(cell) = self.input.get() {
                     let mut input = cell.borrow_mut();
                     Self::apply_event_to_input(&mut input, &event);
+                    refresh_cand_ui = input.offline();
                 }
                 if let Ok(ui_cell) = self.ui.get() {
                     let mut ui = ui_cell.borrow_mut();
+                    if ui.langbar_state.backend != BackendUiState::Offline {
+                        ui.langbar_state.backend = BackendUiState::Offline;
+                        notify_langbar = true;
+                    }
                     if ui
                         .pending_select
                         .as_ref()
-                        .map(|p| p.generation == *generation)
-                        .unwrap_or(false)
+                        .is_some_and(|p| p.generation == *generation)
                     {
                         ui.pending_select = None;
                     }
@@ -284,18 +355,60 @@ impl TextService {
                     cell.borrow_mut().apply_settings(settings);
                 }
                 if let Ok(ui_cell) = self.ui.get() {
-                    ui_cell.borrow_mut().settings = settings.clone();
+                    let mut ui = ui_cell.borrow_mut();
+                    ui.settings = settings.clone();
+                    ui.langbar_state.punct_style = settings.punct_style;
+                    ui.langbar_state.charset = settings.charset;
+                    if ui.langbar_state.backend != BackendUiState::Online {
+                        ui.langbar_state.backend = BackendUiState::Online;
+                    }
+                    notify_langbar = true;
+                }
+                updated_font_size = Some(f32::from(settings.font_size));
+                refresh_cand_ui = self
+                    .input
+                    .get()
+                    .map(|c| c.borrow().composing())
+                    .unwrap_or(false);
+            }
+            WorkerEvent::SessionReady | WorkerEvent::Committed => {
+                if let Ok(ui_cell) = self.ui.get() {
+                    let mut ui = ui_cell.borrow_mut();
+                    if ui.langbar_state.backend != BackendUiState::Online {
+                        ui.langbar_state.backend = BackendUiState::Online;
+                        notify_langbar = true;
+                    }
                 }
             }
-            WorkerEvent::SessionReady | WorkerEvent::Committed => {}
         }
 
-        if let (Some(pending), Some(ctx)) = (replay_pending, context) {
-            self.replay_pending_select(ctx, client_id, pending);
+        if let Some(font_size) = updated_font_size {
+            if let Ok(cw) = self.candidate_window.get() {
+                cw.set_font_size(font_size);
+            }
+        }
+
+        if refresh_cand_ui {
+            if let Some(ctx) = context {
+                self.set_candidate_context(Some(ctx));
+            }
+            self.update_candidate_ui(context.is_none());
+        }
+
+        if notify_langbar {
+            self.notify_langbar_sink();
+        }
+
+        if let Some(pending) = replay_pending {
+            let target_ctx = context
+                .cloned()
+                .or_else(|| self.current_input_context());
+            if let Some(ctx) = target_ctx.as_ref() {
+                self.replay_pending_select(ctx, client_id, pending);
+            }
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn drain_worker_events(&self) {
         let events = {
             let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,11 +420,7 @@ impl TextService {
         if events.is_empty() {
             return;
         }
-        let ctx = self
-            .tsf
-            .get()
-            .ok()
-            .and_then(|c| c.borrow().focused_context.clone());
+        let ctx = self.current_input_context();
         let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
         for ev in events {
             self.apply_single_worker_event(ctx.as_ref(), cid, ev);
@@ -329,16 +438,14 @@ impl TextService {
                 return;
             };
             let input = input_cell.borrow();
+            if !input.composing() || input.offline() || input.loading() {
+                return;
+            }
             let key = key_sink::vk_to_virtual_key(pending.vk);
-            let d = input.preview_key(key, &pending.modifiers);
-            drop(input);
-            d
+            input.preview_key(key, &pending.modifiers)
         };
 
-        if matches!(
-            decision.action,
-            KeyAction::CommitCandidate | KeyAction::CommitRaw | KeyAction::CommitPunctuation
-        ) {
+        if decision.eaten() {
             let _ = self.execute_decision(context, client_id, &decision);
         }
     }
@@ -349,83 +456,328 @@ impl TextService {
         client_id: u32,
         decision: &KeyDecision,
     ) -> Result<bool> {
-        // Apply state transition under a short micro-borrow, then drop before COM/IPC calls.
-        let (raw_keys, generation, limit, should_query, attr_atom) = {
-            let mut input = self.input.get()?.borrow_mut();
-            input.apply(decision);
-            let raw = input.raw_keys().to_string();
-            let gen_id = input.generation();
-            let lim = (input.page_size().max(9) * 4).min(64) as u16;
-            let q = decision.requests_candidates() && !raw.is_empty();
-            let atom = self.display_attribute_atom.get()?.get();
-            (raw, gen_id, lim, q, atom)
-        };
+        if decision.action == KeyAction::Pass {
+            return Ok(false);
+        }
 
         // Invalidate single-step preview cache after consuming a decision.
         if let Ok(ui_cell) = self.ui.get() {
             ui_cell.borrow_mut().last_preview = None;
         }
 
-        // Snapshot CompositionController clone so we never hold `self.composition` borrow across COM calls.
+        // Snapshot CompositionController clone & display attribute atom without holding RefCell borrows across COM.
         let controller = self.composition.get()?.borrow().clone();
+        let attr_atom = self.display_attribute_atom.get()?.get();
 
         match decision.action {
-            KeyAction::Pass => return Ok(false),
-            KeyAction::Append | KeyAction::Backspace | KeyAction::StartSpecial => {
+            KeyAction::Pass => Ok(false),
+            KeyAction::StartSpecial | KeyAction::Append | KeyAction::Backspace => {
+                let (raw_keys, generation, special_mode) = {
+                    let mut input = self.input.get()?.borrow_mut();
+                    input.apply(decision);
+                    (
+                        input.raw_keys().to_string(),
+                        input.generation(),
+                        input.special_mode(),
+                    )
+                };
+
                 if raw_keys.is_empty() {
                     let _ = controller.cancel(client_id);
-                } else {
-                    let _ = controller.start_or_update(context, client_id, &raw_keys, attr_atom);
+                    self.update_candidate_ui(false);
+                    return Ok(true);
                 }
-            }
-            KeyAction::CommitCandidate => {
-                if !decision.commit_text.is_empty() {
-                    if raw_keys.is_empty() {
-                        let _ = controller.commit(context, client_id, &decision.commit_text, None);
+
+                let hr = controller.start_or_update(context, client_id, &raw_keys, attr_atom);
+                if hr.is_err() {
+                    return Err(Error::from_hresult(hr));
+                }
+
+                self.set_candidate_context(Some(context));
+
+                if special_mode != SpecialInputMode::None {
+                    // Synchronous local U/V candidate computation on STA — never query backend.
+                    let query = if raw_keys.len() > 1 {
+                        &raw_keys[1..]
                     } else {
-                        let _ = controller.commit_partial(
-                            context,
-                            client_id,
-                            &decision.commit_text,
-                            &raw_keys,
-                            attr_atom,
-                            None,
-                        );
+                        ""
+                    };
+                    let cands =
+                        query_advanced_special_candidates(special_mode, query, raw_keys.len());
+                    if let Ok(input_cell) = self.input.get() {
+                        input_cell
+                            .borrow_mut()
+                            .apply_candidates(generation, &raw_keys, &cands);
                     }
+                } else {
                     let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = guard.as_ref() {
-                        let learn = !decision.learning_text.is_empty();
-                        w.commit(&decision.commit_text, false, true, learn);
+                        w.request_candidates(generation, raw_keys, MAX_CANDIDATES as u16);
                     }
                 }
+
+                self.update_candidate_ui(false);
+                Ok(true)
             }
-            KeyAction::CommitRaw => {
-                if !decision.commit_text.is_empty() {
-                    let _ = controller.commit(context, client_id, &decision.commit_text, None);
+            KeyAction::CommitCandidate | KeyAction::CommitRaw | KeyAction::CommitPunctuation => {
+                let (previous_input, special_input, partial, remaining_raw, next_gen) = {
+                    let mut input = self.input.get()?.borrow_mut();
+                    let prev = input.clone();
+                    let special = input.special_mode() != SpecialInputMode::None;
+                    let prev_len = input.raw_keys().len();
+                    let is_partial = decision.action == KeyAction::CommitCandidate
+                        && decision.consumed_keys > 0
+                        && decision.consumed_keys < prev_len;
+                    input.apply(decision);
+                    let rem = input.raw_keys().to_string();
+                    let gen_id = input.generation();
+                    (prev, special, is_partial, rem, gen_id)
+                };
+
+                if let Ok(ui_cell) = self.ui.get() {
+                    ui_cell.borrow_mut().pending_select = None;
                 }
-            }
-            KeyAction::CommitPunctuation => {
-                if !decision.punctuation.is_empty() {
-                    let _ = controller.commit(context, client_id, &decision.punctuation, None);
+
+                if partial {
+                    let mut op_res = CompositionOpResult::default();
+                    let hr = controller.commit_partial(
+                        context,
+                        client_id,
+                        &decision.commit_text,
+                        &remaining_raw,
+                        attr_atom,
+                        Some(&mut op_res),
+                    );
+                    if hr.is_err() {
+                        if op_res.state == CompositionWriteState::NotWritten {
+                            *self.input.get()?.borrow_mut() = previous_input;
+                        }
+                        self.update_candidate_ui(false);
+                        return Err(Error::from_hresult(hr));
+                    }
+
+                    self.set_candidate_context(Some(context));
+                    {
+                        let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(w) = guard.as_ref() {
+                            if !special_input && !decision.learning_text.is_empty() {
+                                w.commit(&decision.learning_text, false, true, true);
+                            }
+                            w.request_candidates(next_gen, remaining_raw, MAX_CANDIDATES as u16);
+                        }
+                    }
+                    self.update_candidate_ui(false);
+                    return Ok(true);
                 }
+
+                let mut op_res = CompositionOpResult::default();
+                let hr = if !decision.commit_text.is_empty() {
+                    controller.commit(context, client_id, &decision.commit_text, Some(&mut op_res))
+                } else {
+                    windows::Win32::Foundation::S_OK
+                };
+                if hr.is_err() {
+                    if op_res.state == CompositionWriteState::NotWritten {
+                        *self.input.get()?.borrow_mut() = previous_input;
+                    }
+                    self.update_candidate_ui(false);
+                    return Err(Error::from_hresult(hr));
+                }
+
+                self.update_candidate_ui(false);
+                if !special_input && !decision.learning_text.is_empty() {
+                    let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(w) = guard.as_ref() {
+                        w.commit(&decision.learning_text, true, true, true);
+                    }
+                }
+                Ok(true)
             }
             KeyAction::Cancel => {
+                self.input.get()?.borrow_mut().apply(decision);
                 let _ = controller.cancel(client_id);
+                self.update_candidate_ui(false);
+                Ok(true)
             }
-            KeyAction::PagePrevious | KeyAction::PageNext => {}
-        }
-
-        if should_query {
-            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(w) = guard.as_ref() {
-                w.request_candidates(generation, raw_keys, limit);
+            KeyAction::PagePrevious | KeyAction::PageNext => {
+                self.input.get()?.borrow_mut().apply(decision);
+                self.update_candidate_ui(false);
+                Ok(true)
             }
         }
+    }
 
-        Ok(true)
+    pub(crate) fn current_input_context(&self) -> Option<ITfContext> {
+        let tm = self
+            .tsf
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().thread_mgr.clone());
+        if let Some(thread_mgr) = tm {
+            if let Ok(doc) = unsafe { thread_mgr.GetFocus() } {
+                if let Ok(ctx) = unsafe { doc.GetTop() } {
+                    return Some(ctx);
+                }
+            }
+        }
+        self.tsf.get().ok().and_then(|c| {
+            let tsf = c.borrow();
+            tsf.focused_context
+                .clone()
+                .or_else(|| tsf.candidate_context.clone())
+        })
+    }
+
+    pub(crate) fn set_candidate_context(&self, ctx: Option<&ITfContext>) {
+        if let Ok(tsf_cell) = self.tsf.get() {
+            let mut tsf = tsf_cell.borrow_mut();
+            tsf.candidate_context = ctx.cloned();
+            if let Some(c) = ctx {
+                tsf.focused_context = Some(c.clone());
+            }
+        }
+    }
+
+    pub(crate) fn cancel_input(&self) {
+        if let Ok(ui_cell) = self.ui.get() {
+            let mut ui = ui_cell.borrow_mut();
+            ui.last_preview = None;
+            ui.pending_select = None;
+            ui.last_caret_rect = None;
+        }
+        if let Ok(input_cell) = self.input.get() {
+            input_cell.borrow_mut().cancel();
+        }
+        let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+        if let Ok(comp_cell) = self.composition.get() {
+            let ctrl = comp_cell.borrow().clone();
+            if cid == 0 {
+                ctrl.reset();
+            } else {
+                let _ = ctrl.cancel(cid);
+            }
+        }
+        self.update_candidate_ui(false);
+    }
+
+    pub(crate) fn preserve_input_across_context_change(&self) {
+        if let Ok(ui_cell) = self.ui.get() {
+            ui_cell.borrow_mut().last_preview = None;
+        }
+        let composing = self
+            .input
+            .get()
+            .map(|c| c.borrow().composing())
+            .unwrap_or(false);
+        if !composing {
+            self.cancel_input();
+        }
+    }
+
+    pub(crate) fn select_candidate(&self, candidate_index: usize) {
+        let Some(ctx) = self.current_input_context() else {
+            return;
+        };
+        let decision = match self.input.get() {
+            Ok(cell) => cell.borrow().preview_candidate(candidate_index),
+            Err(_) => return,
+        };
+        if decision.eaten() {
+            let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+            let _ = self.execute_decision(&ctx, cid, &decision);
+        }
+    }
+
+    pub(crate) fn highlight_candidate_for_display(&self, candidate_index: usize) {
+        let changed = self
+            .input
+            .get()
+            .map(|c| c.borrow_mut().select_candidate_for_display(candidate_index))
+            .unwrap_or(false);
+        if changed {
+            self.update_candidate_ui(false);
+        }
+    }
+
+    pub(crate) fn set_page_start_for_display(&self, page_start: usize) {
+        let changed = self
+            .input
+            .get()
+            .map(|c| c.borrow_mut().set_page_start_for_display(page_start))
+            .unwrap_or(false);
+        if changed {
+            self.update_candidate_ui(false);
+        }
+    }
+
+    pub(crate) fn finalize_raw_input(&self) {
+        let Some(ctx) = self.current_input_context() else {
+            return;
+        };
+        let decision = match self.input.get() {
+            Ok(cell) => {
+                let input = cell.borrow();
+                if !input.composing() {
+                    return;
+                }
+                input.preview_key(VK_RETURN, &KeyModifiers::default())
+            }
+            Err(_) => return,
+        };
+        if decision.eaten() {
+            let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+            let _ = self.execute_decision(&ctx, cid, &decision);
+        }
+    }
+
+    pub(crate) fn page_candidates(&self, next: bool) {
+        let Some(ctx) = self.current_input_context() else {
+            return;
+        };
+        let decision = KeyDecision {
+            action: if next {
+                KeyAction::PageNext
+            } else {
+                KeyAction::PagePrevious
+            },
+            ..KeyDecision::default()
+        };
+        let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+        let _ = self.execute_decision(&ctx, cid, &decision);
     }
 
     pub(crate) fn toggle_ascii_mode(&self) {
+        // If actively composing, commit raw pinyin before switching to ASCII mode.
+        let raw_commit_decision = self.input.get().ok().and_then(|cell| {
+            let input = cell.borrow();
+            if input.composing() {
+                Some(input.preview_key(VK_RETURN, &KeyModifiers::default()))
+            } else {
+                None
+            }
+        });
+        if let Some(decision) = raw_commit_decision {
+            let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+            if let Some(ctx) = self.current_input_context() {
+                let _ = self.execute_decision(&ctx, cid, &decision);
+            } else {
+                self.cancel_input();
+            }
+        } else {
+            let has_comp = self
+                .composition
+                .get()
+                .map(|c| c.borrow().has_composition())
+                .unwrap_or(false);
+            if has_comp {
+                let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+                if let Ok(comp_cell) = self.composition.get() {
+                    let ctrl = comp_cell.borrow().clone();
+                    let _ = ctrl.cancel(cid);
+                }
+            }
+        }
+
         let ascii = {
             let Ok(input_cell) = self.input.get() else {
                 return;
@@ -436,7 +788,9 @@ impl TextService {
             next
         };
         if let Ok(ui_cell) = self.ui.get() {
-            ui_cell.borrow_mut().langbar_state.ascii_mode = ascii;
+            let mut ui = ui_cell.borrow_mut();
+            ui.langbar_state.ascii_mode = ascii;
+            ui.last_preview = None;
         }
         let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
         compartments::sync_conversion_mode(self, cid, ascii);
@@ -451,7 +805,7 @@ impl TextService {
             .and_then(|c| c.borrow().langbar_item_sink.clone());
         if let Some(s) = sink {
             unsafe {
-                let _ = s.OnUpdate(windows::Win32::UI::TextServices::TF_LBI_TEXT);
+                let _ = s.OnUpdate(TF_LBI_STATUS | TF_LBI_TEXT | TF_LBI_TOOLTIP | TF_LBI_ICON);
             }
         }
     }
@@ -470,13 +824,218 @@ impl TextService {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn reposition_candidate_window(&self) -> Option<RectI> {
-        let ctx = self
+    fn begin_or_update_ui_element(&self) -> bool {
+        let (mgr, elem) = match self.tsf.get() {
+            Ok(cell) => {
+                let tsf = cell.borrow();
+                (tsf.ui_element_mgr.clone(), tsf.candidate_ui_element.clone())
+            }
+            Err(_) => return false,
+        };
+        let (Some(mgr), Some(elem)) = (mgr, elem) else {
+            return false;
+        };
+        let active = self
+            .uiless_active
+            .get()
+            .map(|c| c.get())
+            .unwrap_or(false);
+        if active {
+            let id = self
+                .candidate_ui_element_id
+                .get()
+                .map(|c| c.get())
+                .unwrap_or(0);
+            if unsafe { mgr.UpdateUIElement(id) }.is_ok() {
+                return true;
+            }
+            self.end_candidate_ui_element();
+            return false;
+        }
+
+        let unk: IUnknown = elem.to_interface();
+        let Ok(elem_if) = unk.cast::<ITfUIElement>() else {
+            return false;
+        };
+        let mut show_ime_ui: BOOL = true.into();
+        let mut id = 0u32;
+        if unsafe { mgr.BeginUIElement(&elem_if, &mut show_ime_ui, &mut id) }.is_err() {
+            return false;
+        }
+        // In TSF ITfUIElementMgr::BeginUIElement:
+        // `*pbShow == FALSE` means UILess mode (host renders candidate list via ITfCandidateListUIElement).
+        // `*pbShow == TRUE` means standard desktop mode (IME renders its own CandidateWindow).
+        if !show_ime_ui.as_bool() {
+            if let Ok(c) = self.candidate_ui_element_id.get() {
+                c.set(id);
+            }
+            if let Ok(c) = self.uiless_active.get() {
+                c.set(true);
+            }
+            let _ = unsafe { elem_if.Show(true) };
+            true
+        } else {
+            let _ = unsafe { mgr.EndUIElement(id) };
+            false
+        }
+    }
+
+    pub(crate) fn end_candidate_ui_element(&self) {
+        let was_active = self
+            .uiless_active
+            .get()
+            .map(|c| c.replace(false))
+            .unwrap_or(false);
+        let id = self
+            .candidate_ui_element_id
+            .get()
+            .map(|c| c.replace(0))
+            .unwrap_or(0);
+        let (mgr, elem) = match self.tsf.get() {
+            Ok(cell) => {
+                let tsf = cell.borrow();
+                (tsf.ui_element_mgr.clone(), tsf.candidate_ui_element.clone())
+            }
+            Err(_) => (None, None),
+        };
+        if was_active {
+            if let Some(mgr) = mgr {
+                let _ = unsafe { mgr.EndUIElement(id) };
+            }
+        }
+        if let Some(elem) = elem {
+            let unk: IUnknown = elem.to_interface();
+            if let Ok(elem_if) = unk.cast::<ITfUIElement>() {
+                let _ = unsafe { elem_if.Show(false) };
+            }
+        }
+    }
+
+    pub(crate) fn update_candidate_ui(&self, refresh_context: bool) {
+        let Ok(cand_win_rc) = self.candidate_window.get() else {
+            return;
+        };
+        let cand_win = Rc::clone(cand_win_rc);
+
+        let (composing, loading, has_fresh, offline) = match self.input.get() {
+            Ok(cell) => {
+                let input = cell.borrow();
+                (
+                    input.composing(),
+                    input.loading(),
+                    input.has_fresh_candidates(),
+                    input.offline(),
+                )
+            }
+            Err(_) => return,
+        };
+
+        if should_preserve_candidate_window(
+            composing,
+            loading,
+            has_fresh,
+            cand_win.is_visible(),
+            cand_win.has_items(),
+        ) {
+            return;
+        }
+
+        if refresh_context && composing {
+            if let Some(ctx) = self.current_input_context() {
+                self.set_candidate_context(Some(&ctx));
+            }
+        }
+
+        let cand_ctx = self
             .tsf
             .get()
             .ok()
-            .and_then(|c| c.borrow().focused_context.clone())?;
+            .and_then(|c| c.borrow().candidate_context.clone());
+
+        let show = composing && cand_ctx.is_some() && (has_fresh || loading || offline);
+        if !show {
+            self.end_candidate_ui_element();
+            cand_win.hide();
+            if let Ok(tsf_cell) = self.tsf.get() {
+                tsf_cell.borrow_mut().candidate_context = None;
+            }
+            return;
+        }
+
+        let (font_size, layout_mode) = self
+            .ui
+            .get()
+            .ok()
+            .map(|c| {
+                let ui = c.borrow();
+                let mode = if ui.langbar_state.vertical {
+                    CandidateLayoutMode::Vertical
+                } else {
+                    CandidateLayoutMode::Horizontal
+                };
+                (f32::from(ui.settings.font_size).clamp(8.0, 32.0), mode)
+            })
+            .unwrap_or((16.0, CandidateLayoutMode::Horizontal));
+
+        let content = {
+            let Ok(input_cell) = self.input.get() else {
+                return;
+            };
+            let input = input_cell.borrow();
+            let page_size = input.page_size().max(1);
+            let page_start = input.page_start();
+            let cands = input.candidates();
+            let end = cands.len().min(page_start + page_size);
+            let mut items = Vec::with_capacity(end.saturating_sub(page_start));
+            for (offset, cand) in cands[page_start..end].iter().enumerate() {
+                items.push(CandidateWindowItem {
+                    candidate_index: page_start + offset,
+                    number: (offset + 1) as u32,
+                    word: cand.word.clone(),
+                });
+            }
+            CandidateWindowContent {
+                preedit: input.raw_keys().to_string(),
+                status: if input.offline() {
+                    CandidateWindowStatus::Offline
+                } else if input.loading() {
+                    CandidateWindowStatus::Loading
+                } else {
+                    CandidateWindowStatus::Ready
+                },
+                items,
+                selected_index: input.selected_index(),
+                total_count: cands.len(),
+                page_index: page_start / page_size,
+                page_size,
+                page_count: input.page_count(),
+                font_size,
+                layout_mode,
+            }
+        };
+
+        let ui_elem = self
+            .tsf
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().candidate_ui_element.clone());
+        if let Some(elem) = ui_elem {
+            elem.set_content(content.clone());
+        }
+        cand_win.set_content(content);
+
+        if self.begin_or_update_ui_element() {
+            // UILess host renders the candidate list; keep our self-drawn window hidden.
+            cand_win.hide();
+            return;
+        }
+
+        if let Some(ctx) = cand_ctx.as_ref() {
+            self.position_and_show_candidate_window(ctx, &cand_win);
+        }
+    }
+
+    fn position_and_show_candidate_window(&self, ctx: &ITfContext, cand_win: &CandidateWindow) {
         let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
         let (last_caret, cand_hwnd) = self
             .ui
@@ -485,7 +1044,75 @@ impl TextService {
             .map(|c| {
                 let mut ui = c.borrow_mut();
                 ui.pending_layout_update = false;
-                (ui.last_caret_rect, ui.candidate_hwnd.unwrap_or_default())
+                (
+                    ui.last_caret_rect,
+                    cand_win.hwnd().or(ui.candidate_hwnd).unwrap_or_default(),
+                )
+            })
+            .unwrap_or((None, HWND::default()));
+
+        let (caret, host_hwnd) = resolve_caret_rect(ctx, cid, last_caret, cand_hwnd);
+        if let Ok(ui_cell) = self.ui.get() {
+            ui_cell.borrow_mut().last_caret_rect = Some(caret);
+        }
+        if cand_win.create(host_hwnd).is_err() {
+            cand_win.hide();
+            return;
+        }
+        if let Ok(ui_cell) = self.ui.get() {
+            ui_cell.borrow_mut().candidate_hwnd = cand_win.hwnd();
+        }
+        if cand_win.show_at(caret, true).is_err() {
+            cand_win.hide();
+        }
+    }
+
+    pub(crate) fn on_candidate_layout_message(&self) {
+        let Ok(cand_win_rc) = self.candidate_window.get() else {
+            return;
+        };
+        let cand_win = Rc::clone(cand_win_rc);
+        if !cand_win.is_visible() {
+            if let Ok(ui_cell) = self.ui.get() {
+                ui_cell.borrow_mut().pending_layout_update = false;
+            }
+            return;
+        }
+        if let Some(caret) = self.reposition_candidate_window() {
+            if cand_win.show_at(caret, true).is_err() {
+                cand_win.hide();
+            }
+        }
+    }
+
+    pub(crate) fn reposition_candidate_window(&self) -> Option<RectI> {
+        let ctx = self
+            .tsf
+            .get()
+            .ok()
+            .and_then(|c| {
+                let tsf = c.borrow();
+                tsf.candidate_context
+                    .clone()
+                    .or_else(|| tsf.focused_context.clone())
+            })?;
+        let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+        let cand_hwnd_live = self
+            .candidate_window
+            .get()
+            .ok()
+            .and_then(|w| w.hwnd());
+        let (last_caret, cand_hwnd) = self
+            .ui
+            .get()
+            .ok()
+            .map(|c| {
+                let mut ui = c.borrow_mut();
+                ui.pending_layout_update = false;
+                (
+                    ui.last_caret_rect,
+                    cand_hwnd_live.or(ui.candidate_hwnd).unwrap_or_default(),
+                )
             })
             .unwrap_or((None, HWND::default()));
         let (caret, _host) = resolve_caret_rect(&ctx, cid, last_caret, cand_hwnd);
@@ -493,6 +1120,41 @@ impl TextService {
             ui_cell.borrow_mut().last_caret_rect = Some(caret);
         }
         Some(caret)
+    }
+}
+
+impl Drop for TextService {
+    fn drop(&mut self) {
+        if let Ok(bridge) = self.callback_bridge.get() {
+            bridge.set(std::ptr::null());
+        }
+
+        let mut worker_opt = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(w) = worker_opt.as_mut() {
+            w.stop();
+        }
+
+        let raw_hwnd = self.msg_hwnd_raw.swap(0, Ordering::AcqRel);
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            msg_window::unlink_message_window(hwnd);
+            if let Ok(tsf_cell) = self.tsf.get() {
+                tsf_cell.borrow_mut().msg_hwnd = None;
+                msg_window::destroy_message_window(hwnd);
+            }
+        }
+
+        if let Ok(cw) = self.candidate_window.get() {
+            cw.destroy();
+        }
+
+        if self.crash_handler_installed.swap(false, Ordering::AcqRel) {
+            remove_crash_dump_handler();
+        }
     }
 }
 

@@ -9,8 +9,9 @@ pub mod settings;
 pub mod utf16;
 
 pub use discovery::{
-    BackendLaunchConfig, FALLBACK_ADMIN_URL, MAX_DISCOVERY_BYTES, MAX_DISCOVERY_URL_LEN,
-    ServerDiscovery, admin_page_url_from_discovery,
+    BackendLaunchConfig, FALLBACK_ADMIN_URL, FALLBACK_SERVER_HOST, FALLBACK_SERVER_PORT,
+    MAX_DISCOVERY_BYTES, MAX_DISCOVERY_URL_LEN, ServerDiscovery, admin_page_url_from_discovery,
+    server_host_port_from_discovery,
 };
 pub use env_file::{merge_env_file_lines, read_env_file_value, remove_env_file_entry};
 pub use lim2::{

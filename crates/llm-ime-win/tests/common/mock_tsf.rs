@@ -11,24 +11,27 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{IDataObject, IEnumGUID};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::TextServices::{
-    IEnumITfCompositionView, IEnumTfContextViews, IEnumTfContexts, IEnumTfDocumentMgrs,
-    IEnumTfFunctionProviders, IEnumTfLangBarItems, IEnumTfProperties, IEnumTfRanges,
-    IEnumTfUIElements, ITfCompartment, ITfCompartmentMgr, ITfCompartmentMgr_Impl,
-    ITfCompartment_Impl, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
-    ITfCompositionView, ITfComposition_Impl, ITfContext, ITfContextComposition,
-    ITfContextComposition_Impl, ITfContextView, ITfContextView_Impl, ITfContext_Impl,
-    ITfDocumentMgr, ITfDocumentMgr_Impl, ITfEditSession, ITfFunctionProvider,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE, IEnumITfCompositionView,
+    IEnumTfContextViews, IEnumTfContexts, IEnumTfDocumentMgrs, IEnumTfFunctionProviders,
+    IEnumTfLangBarItems, IEnumTfProperties, IEnumTfRanges, IEnumTfUIElements,
+    INSERT_TEXT_AT_SELECTION_FLAGS, ITfCompartment, ITfCompartmentEventSink, ITfCompartmentMgr,
+    ITfCompartmentMgr_Impl, ITfCompartment_Impl, ITfComposition, ITfCompositionSink,
+    ITfCompositionSink_Impl, ITfCompositionView, ITfComposition_Impl, ITfContext,
+    ITfContextComposition, ITfContextComposition_Impl, ITfContextView, ITfContextView_Impl,
+    ITfContext_Impl, ITfDocumentMgr, ITfDocumentMgr_Impl, ITfEditSession, ITfFunctionProvider,
     ITfInsertAtSelection, ITfInsertAtSelection_Impl, ITfKeyEventSink, ITfKeystrokeMgr,
     ITfKeystrokeMgr_Impl, ITfLangBarItem, ITfLangBarItemMgr, ITfLangBarItemMgr_Impl,
     ITfLangBarItemSink, ITfProperty, ITfPropertyStore, ITfProperty_Impl, ITfRange,
-    ITfRangeBackup, ITfRange_Impl, ITfReadOnlyProperty, ITfReadOnlyProperty_Impl, ITfThreadMgr,
-    ITfThreadMgr_Impl, ITfUIElement, ITfUIElementMgr, ITfUIElementMgr_Impl, TfAnchor, TfGravity,
-    TfShiftDir, GUID_PROP_ATTRIBUTE, INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END,
+    ITfRangeBackup, ITfRange_Impl, ITfReadOnlyProperty, ITfReadOnlyProperty_Impl, ITfSource,
+    ITfSourceSingle, ITfSourceSingle_Impl, ITfSource_Impl, ITfThreadMgr, ITfThreadMgr_Impl,
+    ITfUIElement, ITfUIElementMgr, ITfUIElementMgr_Impl, TF_ANCHOR_END,
     TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_HALTCOND,
-    TF_IAS_QUERYONLY, TF_LANGBARITEMINFO, TF_PRESERVEDKEY, TF_SELECTION, TS_STATUS,
+    TF_IAS_QUERYONLY, TF_LANGBARITEMINFO, TF_PRESERVEDKEY, TF_SELECTION, TS_STATUS, TfAnchor,
+    TfGravity, TfShiftDir,
 };
 use windows_core::{
-    implement, Error, IUnknownImpl, OutRef, Ref, Result, BOOL, BSTR, GUID, HRESULT, PCWSTR, PWSTR,
+    BOOL, BSTR, ComObject, Error, GUID, HRESULT, IUnknown, IUnknownImpl, Interface, OutRef, PCWSTR,
+    PWSTR, Ref, Result, implement,
 };
 
 pub type SharedDoc = Arc<StaCell<RefCell<MockDocument>>>;
@@ -99,6 +102,7 @@ pub struct MockTsfHost {
     pub compartment_mgr: ITfCompartmentMgr,
     pub langbar_mgr: ITfLangBarItemMgr,
     pub ui_element_mgr: ITfUIElementMgr,
+    tm_obj: ComObject<MockThreadMgr>,
 }
 
 impl MockTsfHost {
@@ -108,11 +112,20 @@ impl MockTsfHost {
         let document_mgr: ITfDocumentMgr = MockDocumentMgr::new(Some(context.clone())).into();
         document.get().unwrap().borrow_mut().document_mgr = Some(document_mgr.clone());
 
-        let thread_mgr: ITfThreadMgr = MockThreadMgr::new().into();
-        let keystroke_mgr: ITfKeystrokeMgr = MockKeystrokeMgr::new().into();
-        let compartment_mgr: ITfCompartmentMgr = MockCompartmentMgr::new().into();
-        let langbar_mgr: ITfLangBarItemMgr = MockLangBarItemMgr::new().into();
-        let ui_element_mgr: ITfUIElementMgr = MockUIElementMgr::new().into();
+        let tm_obj = ComObject::new(MockThreadMgr::with_focus(Some(document_mgr.clone())));
+        let thread_mgr: ITfThreadMgr = tm_obj.to_interface();
+        let keystroke_mgr: ITfKeystrokeMgr = tm_obj.to_interface();
+        let compartment_mgr: ITfCompartmentMgr = tm_obj.to_interface();
+        let langbar_mgr: ITfLangBarItemMgr = tm_obj.to_interface();
+        let ui_element_mgr: ITfUIElementMgr = tm_obj.to_interface();
+
+        // Default OPENCLOSE to 1 (keyboard open), matching Windows TSF default.
+        if let Ok(open_comp) =
+            unsafe { compartment_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }
+        {
+            let one = VARIANT::from(1i32);
+            let _ = unsafe { open_comp.SetValue(1, &one) };
+        }
 
         Self {
             document,
@@ -123,6 +136,7 @@ impl MockTsfHost {
             compartment_mgr,
             langbar_mgr,
             ui_element_mgr,
+            tm_obj,
         }
     }
 
@@ -132,6 +146,10 @@ impl MockTsfHost {
 
     pub fn document_text(&self) -> String {
         self.doc().borrow().text_string()
+    }
+
+    pub fn preserved_keys(&self) -> Vec<(GUID, TF_PRESERVEDKEY)> {
+        self.tm_obj.preserved_keys()
     }
 }
 
@@ -510,22 +528,66 @@ impl ITfContextView_Impl for MockContextView_Impl {
     }
 }
 
-#[implement(ITfContext, ITfInsertAtSelection, ITfContextComposition, Agile = false)]
+#[implement(
+    ITfContext,
+    ITfInsertAtSelection,
+    ITfContextComposition,
+    ITfCompartmentMgr,
+    ITfSource,
+    Agile = false
+)]
 pub struct MockContext {
     document: SharedDoc,
     property: StaCell<ITfProperty>,
     view: StaCell<ITfContextView>,
+    compartments: StaCell<ITfCompartmentMgr>,
+    next_cookie: StaCell<Cell<u32>>,
+    sinks: StaCell<RefCell<HashMap<u32, IUnknown>>>,
 }
 
 impl MockContext {
     pub fn new(document: SharedDoc) -> Self {
         let property: ITfProperty = MockProperty::new(Arc::clone(&document)).into();
         let view: ITfContextView = MockContextView::new(Arc::clone(&document)).into();
+        let compartments: ITfCompartmentMgr = MockCompartmentMgr::new().into();
         Self {
             document,
             property: StaCell::new(property),
             view: StaCell::new(view),
+            compartments: StaCell::new(compartments),
+            next_cookie: StaCell::new(Cell::new(1)),
+            sinks: StaCell::new(RefCell::new(HashMap::new())),
         }
+    }
+}
+
+impl ITfCompartmentMgr_Impl for MockContext_Impl {
+    fn GetCompartment(&self, rguid: *const GUID) -> Result<ITfCompartment> {
+        unsafe { self.compartments.get()?.GetCompartment(rguid) }
+    }
+
+    fn ClearCompartment(&self, tid: u32, rguid: *const GUID) -> Result<()> {
+        unsafe { self.compartments.get()?.ClearCompartment(tid, rguid) }
+    }
+
+    fn EnumCompartments(&self) -> Result<IEnumGUID> {
+        unsafe { self.compartments.get()?.EnumCompartments() }
+    }
+}
+
+impl ITfSource_Impl for MockContext_Impl {
+    fn AdviseSink(&self, _riid: *const GUID, punk: Ref<'_, IUnknown>) -> Result<u32> {
+        let unk = punk.ok().map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        let c = self.next_cookie.get()?;
+        let cookie = c.get();
+        c.set(cookie + 1);
+        self.sinks.get()?.borrow_mut().insert(cookie, unk.clone());
+        Ok(cookie)
+    }
+
+    fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
+        self.sinks.get()?.borrow_mut().remove(&dwcookie);
+        Ok(())
     }
 }
 
@@ -765,16 +827,51 @@ impl ITfDocumentMgr_Impl for MockDocumentMgr_Impl {
     }
 }
 
-#[implement(ITfThreadMgr, Agile = false)]
+#[implement(
+    ITfThreadMgr,
+    ITfKeystrokeMgr,
+    ITfCompartmentMgr,
+    ITfLangBarItemMgr,
+    ITfUIElementMgr,
+    ITfSource,
+    ITfSourceSingle,
+    Agile = false
+)]
 pub struct MockThreadMgr {
     focus: StaCell<RefCell<Option<ITfDocumentMgr>>>,
+    keystroke_mgr: StaCell<ComObject<MockKeystrokeMgr>>,
+    compartment_mgr: StaCell<ITfCompartmentMgr>,
+    langbar_mgr: StaCell<ITfLangBarItemMgr>,
+    ui_element_mgr: StaCell<ITfUIElementMgr>,
+    next_cookie: StaCell<Cell<u32>>,
+    sinks: StaCell<RefCell<HashMap<u32, IUnknown>>>,
+    single_sinks: StaCell<RefCell<HashMap<GUID, IUnknown>>>,
 }
 
 impl MockThreadMgr {
     pub fn new() -> Self {
+        Self::with_focus(None)
+    }
+
+    pub fn with_focus(focus: Option<ITfDocumentMgr>) -> Self {
         Self {
-            focus: StaCell::new(RefCell::new(None)),
+            focus: StaCell::new(RefCell::new(focus)),
+            keystroke_mgr: StaCell::new(ComObject::new(MockKeystrokeMgr::new())),
+            compartment_mgr: StaCell::new(MockCompartmentMgr::new().into()),
+            langbar_mgr: StaCell::new(MockLangBarItemMgr::new().into()),
+            ui_element_mgr: StaCell::new(MockUIElementMgr::new().into()),
+            next_cookie: StaCell::new(Cell::new(1)),
+            sinks: StaCell::new(RefCell::new(HashMap::new())),
+            single_sinks: StaCell::new(RefCell::new(HashMap::new())),
         }
+    }
+
+    pub fn preserved_keys(&self) -> Vec<(GUID, TF_PRESERVEDKEY)> {
+        self.keystroke_mgr
+            .get()
+            .ok()
+            .and_then(|km| km.preserved_keys.get().ok().map(|p| p.borrow().clone()))
+            .unwrap_or_default()
     }
 }
 
@@ -829,14 +926,276 @@ impl ITfThreadMgr_Impl for MockThreadMgr_Impl {
     }
 
     fn GetGlobalCompartment(&self) -> Result<ITfCompartmentMgr> {
+        Ok(self.compartment_mgr.get()?.clone())
+    }
+}
+
+impl ITfKeystrokeMgr_Impl for MockThreadMgr_Impl {
+    fn AdviseKeyEventSink(
+        &self,
+        tid: u32,
+        psink: Ref<'_, ITfKeyEventSink>,
+        fforeground: BOOL,
+    ) -> Result<()> {
+        let km: ITfKeystrokeMgr = self.keystroke_mgr.get()?.to_interface();
+        unsafe { km.AdviseKeyEventSink(tid, psink.as_ref(), fforeground.as_bool()) }
+    }
+
+    fn UnadviseKeyEventSink(&self, tid: u32) -> Result<()> {
+        let km: ITfKeystrokeMgr = self.keystroke_mgr.get()?.to_interface();
+        unsafe { km.UnadviseKeyEventSink(tid) }
+    }
+
+    fn GetForeground(&self) -> Result<GUID> {
         Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn TestKeyDown(&self, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn TestKeyUp(&self, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn KeyDown(&self, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn KeyUp(&self, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn GetPreservedKey(
+        &self,
+        _pic: Ref<'_, ITfContext>,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> Result<GUID> {
+        Err(Error::from_hresult(E_NOTIMPL))
+    }
+
+    fn IsPreservedKey(&self, _rguid: *const GUID, _pprekey: *const TF_PRESERVEDKEY) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn PreserveKey(
+        &self,
+        tid: u32,
+        rguid: *const GUID,
+        prekey: *const TF_PRESERVEDKEY,
+        pchdesc: &PCWSTR,
+        cchdesc: u32,
+    ) -> Result<()> {
+        let km: ITfKeystrokeMgr = self.keystroke_mgr.get()?.to_interface();
+        let slice = if pchdesc.is_null() || cchdesc == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(pchdesc.0, cchdesc as usize) }
+        };
+        unsafe { km.PreserveKey(tid, rguid, prekey, slice) }
+    }
+
+    fn UnpreserveKey(&self, rguid: *const GUID, pprekey: *const TF_PRESERVEDKEY) -> Result<()> {
+        let km: ITfKeystrokeMgr = self.keystroke_mgr.get()?.to_interface();
+        unsafe { km.UnpreserveKey(rguid, pprekey) }
+    }
+
+    fn SetPreservedKeyDescription(
+        &self,
+        _rguid: *const GUID,
+        _pchdesc: &PCWSTR,
+        _cchdesc: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetPreservedKeyDescription(&self, _rguid: *const GUID) -> Result<BSTR> {
+        Ok(BSTR::new())
+    }
+
+    fn SimulatePreservedKey(
+        &self,
+        _pic: Ref<'_, ITfContext>,
+        _rguid: *const GUID,
+    ) -> Result<BOOL> {
+        Ok(false.into())
+    }
+}
+
+impl ITfCompartmentMgr_Impl for MockThreadMgr_Impl {
+    fn GetCompartment(&self, rguid: *const GUID) -> Result<ITfCompartment> {
+        unsafe { self.compartment_mgr.get()?.GetCompartment(rguid) }
+    }
+
+    fn ClearCompartment(&self, tid: u32, rguid: *const GUID) -> Result<()> {
+        unsafe { self.compartment_mgr.get()?.ClearCompartment(tid, rguid) }
+    }
+
+    fn EnumCompartments(&self) -> Result<IEnumGUID> {
+        unsafe { self.compartment_mgr.get()?.EnumCompartments() }
+    }
+}
+
+impl ITfLangBarItemMgr_Impl for MockThreadMgr_Impl {
+    fn EnumItems(&self) -> Result<IEnumTfLangBarItems> {
+        unsafe { self.langbar_mgr.get()?.EnumItems() }
+    }
+
+    fn GetItem(&self, rguid: *const GUID) -> Result<ITfLangBarItem> {
+        unsafe { self.langbar_mgr.get()?.GetItem(rguid) }
+    }
+
+    fn AddItem(&self, punk: Ref<'_, ITfLangBarItem>) -> Result<()> {
+        unsafe { self.langbar_mgr.get()?.AddItem(punk.as_ref()) }
+    }
+
+    fn RemoveItem(&self, punk: Ref<'_, ITfLangBarItem>) -> Result<()> {
+        unsafe { self.langbar_mgr.get()?.RemoveItem(punk.as_ref()) }
+    }
+
+    fn AdviseItemSink(
+        &self,
+        punk: Ref<'_, ITfLangBarItemSink>,
+        pdwcookie: *mut u32,
+        rguiditem: *const GUID,
+    ) -> Result<()> {
+        if !pdwcookie.is_null() {
+            unsafe { *pdwcookie = 1 };
+        }
+        let _ = (punk, rguiditem);
+        Ok(())
+    }
+
+    fn UnadviseItemSink(&self, _dwcookie: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetItemFloatingRect(&self, _dwthreadid: u32, _rguid: *const GUID) -> Result<RECT> {
+        Ok(RECT::default())
+    }
+
+    fn GetItemsStatus(
+        &self,
+        _ulcount: u32,
+        _prgguid: *const GUID,
+        _pdwstatus: *mut u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetItemNum(&self) -> Result<u32> {
+        unsafe { self.langbar_mgr.get()?.GetItemNum() }
+    }
+
+    fn GetItems(
+        &self,
+        _ulcount: u32,
+        _ppitem: OutRef<'_, ITfLangBarItem>,
+        _pinfo: *mut TF_LANGBARITEMINFO,
+        _pdwstatus: *mut u32,
+        pcfetched: *mut u32,
+    ) -> Result<()> {
+        if !pcfetched.is_null() {
+            unsafe { *pcfetched = 0 };
+        }
+        Ok(())
+    }
+
+    fn AdviseItemsSink(
+        &self,
+        _ulcount: u32,
+        _ppunk: *const Option<ITfLangBarItemSink>,
+        _pguiditem: *const GUID,
+        _pdwcookie: *mut u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn UnadviseItemsSink(&self, _ulcount: u32, _pdwcookie: *const u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ITfUIElementMgr_Impl for MockThreadMgr_Impl {
+    fn BeginUIElement(
+        &self,
+        pelement: Ref<'_, ITfUIElement>,
+        pbshow: *mut BOOL,
+        pdwuielementid: *mut u32,
+    ) -> Result<()> {
+        unsafe {
+            self.ui_element_mgr
+                .get()?
+                .BeginUIElement(pelement.as_ref(), pbshow, pdwuielementid)
+        }
+    }
+
+    fn UpdateUIElement(&self, dwuielementid: u32) -> Result<()> {
+        unsafe { self.ui_element_mgr.get()?.UpdateUIElement(dwuielementid) }
+    }
+
+    fn EndUIElement(&self, dwuielementid: u32) -> Result<()> {
+        unsafe { self.ui_element_mgr.get()?.EndUIElement(dwuielementid) }
+    }
+
+    fn GetUIElement(&self, dwuielementid: u32) -> Result<ITfUIElement> {
+        unsafe { self.ui_element_mgr.get()?.GetUIElement(dwuielementid) }
+    }
+
+    fn EnumUIElements(&self) -> Result<IEnumTfUIElements> {
+        unsafe { self.ui_element_mgr.get()?.EnumUIElements() }
+    }
+}
+
+impl ITfSource_Impl for MockThreadMgr_Impl {
+    fn AdviseSink(&self, _riid: *const GUID, punk: Ref<'_, IUnknown>) -> Result<u32> {
+        let unk = punk.ok().map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        let c = self.next_cookie.get()?;
+        let cookie = c.get();
+        c.set(cookie + 1);
+        self.sinks.get()?.borrow_mut().insert(cookie, unk.clone());
+        Ok(cookie)
+    }
+
+    fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
+        self.sinks.get()?.borrow_mut().remove(&dwcookie);
+        Ok(())
+    }
+}
+
+impl ITfSourceSingle_Impl for MockThreadMgr_Impl {
+    fn AdviseSingleSink(
+        &self,
+        _tid: u32,
+        riid: *const GUID,
+        punk: Ref<'_, IUnknown>,
+    ) -> Result<()> {
+        if riid.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        let unk = punk.ok().map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        self.single_sinks
+            .get()?
+            .borrow_mut()
+            .insert(unsafe { *riid }, unk.clone());
+        Ok(())
+    }
+
+    fn UnadviseSingleSink(&self, _tid: u32, riid: *const GUID) -> Result<()> {
+        if !riid.is_null() {
+            self.single_sinks
+                .get()?
+                .borrow_mut()
+                .remove(unsafe { &*riid });
+        }
+        Ok(())
     }
 }
 
 #[implement(ITfKeystrokeMgr, Agile = false)]
 pub struct MockKeystrokeMgr {
     sink: StaCell<RefCell<Option<ITfKeyEventSink>>>,
-    preserved_keys: StaCell<RefCell<Vec<(GUID, TF_PRESERVEDKEY)>>>,
+    pub(crate) preserved_keys: StaCell<RefCell<Vec<(GUID, TF_PRESERVEDKEY)>>>,
 }
 
 impl MockKeystrokeMgr {
@@ -948,15 +1307,21 @@ impl ITfKeystrokeMgr_Impl for MockKeystrokeMgr_Impl {
     }
 }
 
-#[implement(ITfCompartment, Agile = false)]
+#[implement(ITfCompartment, ITfSource, Agile = false)]
 pub struct MockCompartment {
+    guid: GUID,
     value: StaCell<Cell<i32>>,
+    next_cookie: StaCell<Cell<u32>>,
+    sinks: StaCell<RefCell<Vec<(u32, ITfCompartmentEventSink)>>>,
 }
 
 impl MockCompartment {
-    pub fn new() -> Self {
+    pub fn new(guid: GUID) -> Self {
         Self {
+            guid,
             value: StaCell::new(Cell::new(0)),
+            next_cookie: StaCell::new(Cell::new(1)),
+            sinks: StaCell::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -965,11 +1330,45 @@ impl ITfCompartment_Impl for MockCompartment_Impl {
     fn SetValue(&self, _tid: u32, pvarvalue: *const VARIANT) -> Result<()> {
         let lval = read_variant_i4(pvarvalue)?;
         self.value.get()?.set(lval);
+        // Synchronously fire reentrant `OnChange` callbacks just like Windows TSF.
+        let targets: Vec<ITfCompartmentEventSink> = self
+            .sinks
+            .get()?
+            .borrow()
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        for sink in targets {
+            let _ = unsafe { sink.OnChange(&self.guid) };
+        }
         Ok(())
     }
 
     fn GetValue(&self) -> Result<VARIANT> {
         Ok(VARIANT::from(self.value.get()?.get()))
+    }
+}
+
+impl ITfSource_Impl for MockCompartment_Impl {
+    fn AdviseSink(&self, riid: *const GUID, punk: Ref<'_, IUnknown>) -> Result<u32> {
+        if riid.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        let unk = punk.ok().map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        let sink: ITfCompartmentEventSink = unk.cast()?;
+        let c = self.next_cookie.get()?;
+        let cookie = c.get();
+        c.set(cookie + 1);
+        self.sinks.get()?.borrow_mut().push((cookie, sink));
+        Ok(cookie)
+    }
+
+    fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
+        self.sinks
+            .get()?
+            .borrow_mut()
+            .retain(|(ck, _)| *ck != dwcookie);
+        Ok(())
     }
 }
 
@@ -996,7 +1395,7 @@ impl ITfCompartmentMgr_Impl for MockCompartmentMgr_Impl {
         let mut map = cell.borrow_mut();
         let comp = map
             .entry(key)
-            .or_insert_with(|| MockCompartment::new().into());
+            .or_insert_with(|| MockCompartment::new(key).into());
         Ok(comp.clone())
     }
 

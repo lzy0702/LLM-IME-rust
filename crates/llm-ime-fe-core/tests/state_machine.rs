@@ -955,3 +955,58 @@ fn v_mode_live_operators_and_informational_or_local_punct_guards() {
         assert!(period.learning_text.is_empty());
     }
 }
+
+#[test]
+fn shifted_digits_while_composing_emit_punctuation_not_candidate_selection() {
+    for (digit, ch, expected_punct) in [
+        ('1', '!', "！"),
+        ('6', '^', "……"),
+        ('9', '(', "（"),
+    ] {
+        let mut input = InputStateMachine::new();
+        apply_plain(&mut input, 'N');
+        apply_plain(&mut input, 'I');
+        let cands: Vec<Candidate> = (1..=9)
+            .map(|idx| Candidate::new(format!("词{idx}"), 2))
+            .collect();
+        assert!(input.apply_candidates(input.generation(), "ni", &cands));
+
+        let shifted = input.preview_key(
+            vk(digit),
+            &KeyModifiers {
+                shift: true,
+                character: Some(ch),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            shifted.action,
+            KeyAction::CommitPunctuation,
+            "Shift+{digit} ({ch}) should commit punctuation"
+        );
+        assert_eq!(shifted.punctuation, expected_punct);
+        assert_eq!(shifted.commit_text, format!("词1{expected_punct}"));
+        assert_eq!(shifted.learning_text, "词1");
+
+        // Unshifted digit still selects the matching candidate.
+        let unshifted = input.preview_key(vk(digit), &mods_char(digit));
+        assert_eq!(unshifted.action, KeyAction::CommitCandidate);
+        assert_eq!(unshifted.commit_text, format!("词{digit}"));
+    }
+
+    // While loading (no fresh candidates), Shift+1 also commits raw+punctuation rather than "ni1".
+    let mut loading_input = InputStateMachine::new();
+    apply_plain(&mut loading_input, 'N');
+    apply_plain(&mut loading_input, 'I');
+    let loading_bang = loading_input.preview_key(
+        vk('1'),
+        &KeyModifiers {
+            shift: true,
+            character: Some('!'),
+            ..Default::default()
+        },
+    );
+    assert_eq!(loading_bang.action, KeyAction::CommitPunctuation);
+    assert_eq!(loading_bang.commit_text, "ni！");
+}
+

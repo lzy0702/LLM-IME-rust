@@ -247,10 +247,14 @@ if ($GrantAppContainerAcl -ne "") {
 
 # ---- 7. Tests (unless -SkipTests) --------------------------------------------
 if (-not $SkipTests) {
-  Write-Host "=== Running cargo test --workspace ==="
+  $testArgs = @("test", "--workspace")
+  if ($LegacyCppBackend) {
+    $testArgs += @("--features", "llm-ime-win/legacy-cpp-backend")
+  }
+  Write-Host ("=== Running cargo {0} ===" -f ($testArgs -join " "))
   Push-Location $repoRoot
   try {
-    Invoke-Checked "cargo" @("test", "--workspace") "cargo test --workspace"
+    Invoke-Checked "cargo" $testArgs "cargo test"
   } finally {
     Pop-Location
   }
@@ -267,13 +271,30 @@ if (-not $SkipTests) {
     "apps/ime/tests/upgrade_matrix.ps1",
     "apps/ime/tests/installer_user_scope.ps1"
   )
-  foreach ($relSuite in $psSuites) {
-    $suitePath = Join-Path $repoRoot $relSuite
-    if (-not (Test-Path -LiteralPath $suitePath -PathType Leaf)) {
-      throw "Regression suite not found: $suitePath"
+  $psTempRoot = Join-Path ([IO.Path]::GetTempPath()) ("llm-ime-rs-ps-" + $PID + "-" + [Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $psTempRoot -Force | Out-Null
+  try {
+    foreach ($relSuite in $psSuites) {
+      $suitePath = Join-Path $repoRoot $relSuite
+      if (-not (Test-Path -LiteralPath $suitePath -PathType Leaf)) {
+        throw "Regression suite not found: $suitePath"
+      }
+      $suiteName = [IO.Path]::GetFileNameWithoutExtension($suitePath)
+      $suiteWorkDir = Join-Path $psTempRoot $suiteName
+      New-Item -ItemType Directory -Path $suiteWorkDir -Force | Out-Null
+      Write-Host ("=== Running {0} ===" -f $relSuite)
+      Invoke-Checked $shellExe @(
+        "-NoProfile",
+        "-NonInteractive",
+        "-File", $suitePath,
+        "-DllPath", $stagedDll,
+        "-WorkDir", $suiteWorkDir
+      ) $relSuite
     }
-    Write-Host ("=== Running {0} ===" -f $relSuite)
-    Invoke-Checked $shellExe @("-NoProfile", "-File", $suitePath) $relSuite
+  } finally {
+    if (Test-Path -LiteralPath $psTempRoot) {
+      Remove-Item -LiteralPath $psTempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
 } else {
   Write-Host "Skipping tests (-SkipTests)."

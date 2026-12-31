@@ -1,20 +1,32 @@
 use std::ffi::c_void;
+use std::fs;
 
-use llm_ime_proto::{FrontendSettings, FrontendSettingsPatch};
+use llm_ime_proto::{
+    FrontendSettings, FrontendSettingsPatch, MAX_DISCOVERY_BYTES, server_host_port_from_discovery,
+};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_REFRESH, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_REFRESH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR};
+
+use crate::system::runtime_paths::server_discovery_path;
 
 const USER_AGENT: &str = "LlmIme/0.9";
 const SETTINGS_PATH: &str = "/api/settings";
 const MAX_SETTINGS_BODY_BYTES: usize = 64 * 1024;
 
+const RESOLVE_TIMEOUT_MS: i32 = 500;
+const CONNECT_TIMEOUT_MS: i32 = 500;
+const SEND_TIMEOUT_MS: i32 = 750;
+const RECEIVE_TIMEOUT_MS: i32 = 750;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsHttpError {
     WinHttp(String),
+    HttpStatus(u32),
     BodyTooLarge,
     Parse(String),
 }
@@ -30,6 +42,18 @@ impl Drop for WinHttpHandle {
             self.0 = std::ptr::null_mut();
         }
     }
+}
+
+/// Resolves the running C++ backend HTTP `(host, port)` from `runtime/server.json`,
+/// falling back to `127.0.0.1:40001`.
+pub fn resolve_legacy_http_host_port() -> (String, u16) {
+    let path = server_discovery_path();
+    let bytes = fs::metadata(&path)
+        .ok()
+        .filter(|m| (m.len() as usize) <= MAX_DISCOVERY_BYTES)
+        .and_then(|_| fs::read(&path).ok())
+        .filter(|b| b.len() <= MAX_DISCOVERY_BYTES);
+    server_host_port_from_discovery(bytes.as_deref())
 }
 
 /// Fetches `/api/settings` from `apps/backend-cpp` using WinHTTP.
@@ -77,6 +101,17 @@ fn http_request(
     }
     let session = WinHttpHandle(session);
 
+    unsafe {
+        WinHttpSetTimeouts(
+            session.0,
+            RESOLVE_TIMEOUT_MS,
+            CONNECT_TIMEOUT_MS,
+            SEND_TIMEOUT_MS,
+            RECEIVE_TIMEOUT_MS,
+        )
+    }
+    .map_err(|e| SettingsHttpError::WinHttp(format!("WinHttpSetTimeouts failed: {e}")))?;
+
     let host_w = HSTRING::from(host);
     let connect = unsafe { WinHttpConnect(session.0, &host_w, port, 0) };
     if connect.is_null() {
@@ -105,7 +140,7 @@ fn http_request(
     let request = WinHttpHandle(request);
 
     let headers = if body.is_some() {
-        Some(HSTRING::from("Content-Type: application/json\r\n"))
+        Some(HSTRING::from("Content-Type: application/json; charset=utf-8\r\n"))
     } else {
         None
     };
@@ -118,6 +153,23 @@ fn http_request(
         .map_err(|e| SettingsHttpError::WinHttp(e.to_string()))?;
     unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }
         .map_err(|e| SettingsHttpError::WinHttp(e.to_string()))?;
+
+    let mut status = 0u32;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast::<c_void>()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    }
+    .map_err(|e| SettingsHttpError::WinHttp(format!("WinHttpQueryHeaders failed: {e}")))?;
+    if status != 200 {
+        return Err(SettingsHttpError::HttpStatus(status));
+    }
 
     let mut out = Vec::new();
     loop {

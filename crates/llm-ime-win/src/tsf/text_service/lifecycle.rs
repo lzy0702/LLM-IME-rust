@@ -1,23 +1,100 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use windows::Win32::UI::TextServices::{
-    ITfComposition, ITfCompositionSink_Impl, ITfContext, ITfDocumentMgr, ITfKeyEventSink,
-    ITfKeystrokeMgr, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfTextLayoutSink,
-    ITfTextLayoutSink_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr,
-    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TfLayoutCode, TF_PRESERVEDKEY,
+    CLSID_TF_CategoryMgr, ITfCategoryMgr, ITfComposition, ITfCompositionSink_Impl, ITfContext,
+    ITfContextView, ITfDocumentMgr, ITfFunctionProvider, ITfKeyEventSink, ITfKeystrokeMgr,
+    ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfSourceSingle,
+    ITfTextInputProcessorEx, ITfTextLayoutSink, ITfTextLayoutSink_Impl, ITfThreadFocusSink,
+    ITfThreadFocusSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfUIElementMgr, TF_LC_CHANGE, TF_MOD_ON_KEYUP, TF_PRESERVEDKEY, TfLayoutCode,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows_core::{IUnknownImpl, InRef, Interface, Result};
+use windows_core::{ComObject, IUnknown, IUnknownImpl, InRef, Interface, Result};
 
 use crate::com_try;
-use crate::ipc::native_lim2::DEFAULT_LIM2_PIPE_NAME;
 use crate::ipc::BackendWorker;
-use crate::tsf::guids::GUID_IME_MODE_PRESERVED_KEY;
+use crate::sta_cell::StaCell;
+use crate::system::diagnostics::{install_crash_dump_handler_tracked, remove_crash_dump_handler};
+use crate::tsf::guids::{GUID_DISPLAY_ATTRIBUTE, GUID_IME_MODE_PRESERVED_KEY};
 use crate::tsf::text_service::{
-    compartments, msg_window, TextService, TextService_Impl, TF_INVALID_COOKIE, WM_CANDIDATE_LAYOUT,
+    TF_INVALID_COOKIE, TextService, TextService_Impl, WM_CANDIDATE_LAYOUT, compartments, msg_window,
 };
+use crate::ui::uiless_element::{CandidateUiElement, CandidateUiElementCallbacks};
 
-const MOD_CONTROL_SHIFT: u32 = 0x0002 | 0x0004; // TF_MOD_CONTROL | TF_MOD_SHIFT
+fn invoke_with_bridge<R>(
+    bridge: &Arc<StaCell<Cell<*const TextService_Impl>>>,
+    f: impl FnOnce(&TextService_Impl) -> R,
+) -> Option<R> {
+    let cell = bridge.get().ok()?;
+    let ptr = cell.get();
+    if ptr.is_null() {
+        return None;
+    }
+    // Hold a temporary strong COM reference across the callback so reentrant
+    // deactivation/release cannot free `TextService_Impl` mid-call.
+    let impl_ref = unsafe { &*ptr };
+    let _keep_alive: ITfTextInputProcessorEx = impl_ref.to_interface();
+    Some(f(impl_ref))
+}
+
+fn build_ui_element_callbacks(
+    bridge: &Arc<StaCell<Cell<*const TextService_Impl>>>,
+) -> CandidateUiElementCallbacks {
+    let b_doc = Arc::clone(bridge);
+    let b_page = Arc::clone(bridge);
+    let b_hl = Arc::clone(bridge);
+    let b_sel = Arc::clone(bridge);
+    let b_abort = Arc::clone(bridge);
+    let b_raw = Arc::clone(bridge);
+
+    CandidateUiElementCallbacks {
+        document_mgr: Some(Box::new(move || {
+            invoke_with_bridge(&b_doc, |svc| {
+                let tm = svc.tsf.get().ok()?.borrow().thread_mgr.clone()?;
+                unsafe { tm.GetFocus() }.ok()
+            })
+            .flatten()
+        })),
+        set_page_start: Some(Box::new(move |start| {
+            let _ = invoke_with_bridge(&b_page, |svc| {
+                svc.set_page_start_for_display(start);
+            });
+        })),
+        highlight: Some(Box::new(move |idx| {
+            let _ = invoke_with_bridge(&b_hl, |svc| {
+                svc.highlight_candidate_for_display(idx);
+            });
+        })),
+        select: Some(Box::new(move |idx| {
+            let _ = invoke_with_bridge(&b_sel, |svc| {
+                svc.select_candidate(idx);
+            });
+        })),
+        abort: Some(Box::new(move || {
+            let _ = invoke_with_bridge(&b_abort, |svc| {
+                svc.cancel_input();
+            });
+        })),
+        finalize_raw: Some(Box::new(move || {
+            let _ = invoke_with_bridge(&b_raw, |svc| {
+                svc.finalize_raw_input();
+            });
+        })),
+    }
+}
+
+fn same_document_mgr(a: &ITfDocumentMgr, b: &ITfDocumentMgr) -> bool {
+    match (a.cast::<IUnknown>().ok(), b.cast::<IUnknown>().ok()) {
+        (Some(x), Some(y)) => x.as_raw() == y.as_raw(),
+        _ => a.as_raw() == b.as_raw(),
+    }
+}
 
 pub(crate) fn activate_ex(
     this: &TextService_Impl,
@@ -26,23 +103,76 @@ pub(crate) fn activate_ex(
     dwflags: u32,
 ) -> Result<()> {
     let service: &TextService = this.self_service();
+    if service.active.get()?.get() {
+        let _ = deactivate(this);
+    }
+
     service.client_id.get()?.set(tid);
     service.activate_flags.get()?.set(dwflags);
     service.active.get()?.set(true);
+    service
+        .callback_bridge
+        .get()?
+        .set(this as *const TextService_Impl);
+
+    let ui_element_mgr = thread_mgr.cast::<ITfUIElementMgr>().ok();
+    let ui_elem = ComObject::new(CandidateUiElement::new(build_ui_element_callbacks(
+        &service.callback_bridge,
+    )));
 
     {
         let mut tsf = service.tsf.get()?.borrow_mut();
         tsf.thread_mgr = Some(thread_mgr.clone());
+        tsf.ui_element_mgr = ui_element_mgr;
+        tsf.candidate_ui_element = Some(ui_elem);
+    }
+
+    // Wire CandidateWindow mouse/UIA selection and page navigation callbacks.
+    {
+        let cand_win = Rc::clone(service.candidate_window.get()?);
+        let b_sel = Arc::clone(&service.callback_bridge);
+        cand_win.set_selection_callback(move |idx| {
+            let _ = invoke_with_bridge(&b_sel, |svc| {
+                svc.select_candidate(idx);
+            });
+        });
+        let b_page = Arc::clone(&service.callback_bridge);
+        cand_win.set_page_callback(move |next| {
+            let _ = invoke_with_bridge(&b_page, |svc| {
+                svc.page_candidates(next);
+            });
+        });
+    }
+
+    // Register inline preedit display attribute GUID atom via ITfCategoryMgr.
+    if let Ok(cat_mgr) =
+        unsafe { CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) }
+    {
+        if let Ok(atom) = unsafe { cat_mgr.RegisterGUID(&GUID_DISPLAY_ATTRIBUTE) } {
+            service.display_attribute_atom.get()?.set(atom);
+        }
+    }
+
+    // Advise ITfFunctionProvider via ITfSourceSingle.
+    if let Ok(source_single) = thread_mgr.cast::<ITfSourceSingle>() {
+        let fp: ITfFunctionProvider = this.to_interface();
+        if unsafe { source_single.AdviseSingleSink(tid, &ITfFunctionProvider::IID, &fp) }.is_ok() {
+            service.function_provider_advised.get()?.set(true);
+        }
     }
 
     // Create hidden STA message window for async backend events & layout updates.
-    let msg_hwnd = msg_window::create_message_window();
+    let msg_hwnd = msg_window::create_message_window(service);
     if let Some(hwnd) = msg_hwnd {
+        service
+            .msg_hwnd_raw
+            .store(hwnd.0 as isize, Ordering::Release);
         service.tsf.get()?.borrow_mut().msg_hwnd = Some(hwnd);
     }
 
-    // Start background full-duplex IPC worker (joined automatically before `_module_ref` drops).
-    let worker = BackendWorker::start(DEFAULT_LIM2_PIPE_NAME, msg_hwnd);
+    // Start background IPC worker using the session pipe path (joined before `_module_ref` drops).
+    let worker = BackendWorker::start(service.pipe_path.clone(), msg_hwnd);
+    worker.request_settings();
     *service.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
 
     // Advise ThreadMgrEventSink & ThreadFocusSink.
@@ -57,7 +187,7 @@ pub(crate) fn activate_ex(
         }
     }
 
-    // Advise KeyEventSink & register preserved key.
+    // Advise KeyEventSink & register lone-Shift preserved key ({ VK_SHIFT, TF_MOD_ON_KEYUP }).
     if let Ok(km) = thread_mgr.cast::<ITfKeystrokeMgr>() {
         let sink: ITfKeyEventSink = this.to_interface();
         let _ = unsafe { km.AdviseKeyEventSink(tid, &sink, true) };
@@ -80,17 +210,46 @@ pub(crate) fn activate_ex(
         }
     }
 
+    service.notify_langbar_sink();
+
+    if install_crash_dump_handler_tracked() {
+        service
+            .crash_handler_installed
+            .store(true, Ordering::Release);
+    }
+
     Ok(())
 }
 
 pub(crate) fn deactivate(this: &TextService_Impl) -> Result<()> {
     let service: &TextService = this.self_service();
+    if !service.active.get()?.replace(false) {
+        service.client_id.get()?.set(0);
+        return Ok(());
+    }
+
+    if service.crash_handler_installed.swap(false, Ordering::AcqRel) {
+        remove_crash_dump_handler();
+    }
+
+    service.callback_bridge.get()?.set(std::ptr::null());
     let tid = service.client_id.get()?.get();
 
-    // Unbind layout sink first.
+    // Cancel active input, hide candidate UI, and unbind layout sink first.
+    service.cancel_input();
     update_text_layout_sink(this, None);
 
-    // Restore original CONVERSIONMODE and unadvise compartments.
+    // Synchronously stop & join worker thread before destroying message window or releasing handles.
+    let mut worker_opt = service
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(w) = worker_opt.as_mut() {
+        w.stop();
+    }
+
+    // Restore original CONVERSIONMODE and unadvise TSF sinks.
     let thread_mgr = service.tsf.get()?.borrow().thread_mgr.clone();
     if let Some(tm) = thread_mgr.as_ref() {
         compartments::restore_conversion_mode(service, tm, tid);
@@ -99,6 +258,14 @@ pub(crate) fn deactivate(this: &TextService_Impl) -> Result<()> {
         if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
             unregister_preserved_key(&km);
             let _ = unsafe { km.UnadviseKeyEventSink(tid) };
+        }
+
+        if service.function_provider_advised.get()?.replace(false) {
+            if let Ok(source_single) = tm.cast::<ITfSourceSingle>() {
+                let _ = unsafe {
+                    source_single.UnadviseSingleSink(tid, &ITfFunctionProvider::IID)
+                };
+            }
         }
 
         if let Ok(lb) = tm.cast::<ITfLangBarItemMgr>() {
@@ -118,30 +285,27 @@ pub(crate) fn deactivate(this: &TextService_Impl) -> Result<()> {
         }
     }
 
-    // Cancel any active composition and detach sink.
-    let controller = service.composition.get()?.borrow().clone();
-    let _ = controller.cancel(tid);
-    service.unbind_composition_sink();
-
-    // Synchronously stop & join worker thread before releasing handles.
-    let mut worker_opt = service
-        .worker
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(w) = worker_opt.as_mut() {
-        w.stop();
+    // End UILess element and destroy self-drawn candidate window.
+    service.end_candidate_ui_element();
+    {
+        let cand_win = Rc::clone(service.candidate_window.get()?);
+        cand_win.destroy();
     }
 
-    // Destroy hidden message window and release TSF references.
-    let hwnd = {
+    // Detach composition sink and reset composition state.
+    let controller = service.composition.get()?.borrow().clone();
+    controller.reset();
+    service.unbind_composition_sink();
+
+    // Destroy hidden message window and release TSF references (dropping RefMut before Release).
+    service.msg_hwnd_raw.store(0, Ordering::Release);
+    let (hwnd, old_handles) = {
         let mut tsf = service.tsf.get()?.borrow_mut();
-        tsf.thread_mgr = None;
-        tsf.focused_context = None;
-        tsf.text_layout_context = None;
-        tsf.langbar_item_sink = None;
-        tsf.msg_hwnd.take()
+        let h = tsf.msg_hwnd.take();
+        let prev = std::mem::take(&mut *tsf);
+        (h, prev)
     };
+    drop(old_handles);
     if let Some(h) = hwnd {
         msg_window::destroy_message_window(h);
     }
@@ -151,25 +315,30 @@ pub(crate) fn deactivate(this: &TextService_Impl) -> Result<()> {
         ui.pending_select = None;
         ui.last_preview = None;
         ui.pending_layout_update = false;
+        ui.candidate_hwnd = None;
+        ui.last_caret_rect = None;
     }
 
-    service.active.get()?.set(false);
+    service.display_attribute_atom.get()?.set(0);
+    service.client_id.get()?.set(0);
+    service.activate_flags.get()?.set(0);
+    service.shift_combo_used.get()?.set(false);
     Ok(())
 }
 
 fn register_preserved_key(km: &ITfKeystrokeMgr, tid: u32) {
     let prekey = TF_PRESERVEDKEY {
-        uVKey: VK_SPACE.0 as u32,
-        uModifiers: MOD_CONTROL_SHIFT,
+        uVKey: VK_SHIFT.0 as u32,
+        uModifiers: TF_MOD_ON_KEYUP,
     };
-    let desc: Vec<u16> = "Toggle LLM IME".encode_utf16().collect();
+    let desc: Vec<u16> = "LLM IME Chinese/English mode".encode_utf16().collect();
     let _ = unsafe { km.PreserveKey(tid, &GUID_IME_MODE_PRESERVED_KEY, &prekey, &desc) };
 }
 
 fn unregister_preserved_key(km: &ITfKeystrokeMgr) {
     let prekey = TF_PRESERVEDKEY {
-        uVKey: VK_SPACE.0 as u32,
-        uModifiers: MOD_CONTROL_SHIFT,
+        uVKey: VK_SHIFT.0 as u32,
+        uModifiers: TF_MOD_ON_KEYUP,
     };
     let _ = unsafe { km.UnpreserveKey(&GUID_IME_MODE_PRESERVED_KEY, &prekey) };
 }
@@ -216,13 +385,16 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     }
 
     fn OnUninitDocumentMgr(&self, _pdim: InRef<'_, ITfDocumentMgr>) -> Result<()> {
-        Ok(())
+        com_try!({
+            self.cancel_input();
+            Ok(())
+        })
     }
 
     fn OnSetFocus(
         &self,
         pdimfocus: InRef<'_, ITfDocumentMgr>,
-        _pdimprevfocus: InRef<'_, ITfDocumentMgr>,
+        pdimprevfocus: InRef<'_, ITfDocumentMgr>,
     ) -> Result<()> {
         com_try!({
             let next_ctx = pdimfocus
@@ -230,17 +402,13 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .and_then(|dm| unsafe { dm.GetTop() }.ok());
             update_text_layout_sink(self, next_ctx.as_ref());
 
-            let preserve = self
-                .ui
-                .get()
-                .map(|c| c.borrow().preserve_input_across_context_change)
-                .unwrap_or(true);
-            if !preserve {
-                let cid = self.client_id.get()?.get();
-                let ctrl = self.composition.get()?.borrow().clone();
-                let _ = ctrl.cancel(cid);
-                self.input.get()?.borrow_mut().cancel();
+            if let (Some(focus), Some(prev)) = (pdimfocus.as_ref(), pdimprevfocus.as_ref()) {
+                if !same_document_mgr(focus, prev) {
+                    self.cancel_input();
+                    return Ok(());
+                }
             }
+            self.preserve_input_across_context_change();
             Ok(())
         })
     }
@@ -248,12 +416,16 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnPushContext(&self, pic: InRef<'_, ITfContext>) -> Result<()> {
         com_try!({
             update_text_layout_sink(self, pic.as_ref());
+            self.preserve_input_across_context_change();
             Ok(())
         })
     }
 
     fn OnPopContext(&self, _pic: InRef<'_, ITfContext>) -> Result<()> {
-        Ok(())
+        com_try!({
+            self.preserve_input_across_context_change();
+            Ok(())
+        })
     }
 }
 
@@ -268,23 +440,17 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
                     }
                 }
             }
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_ref() {
+                w.request_settings();
+            }
             Ok(())
         })
     }
 
     fn OnKillThreadFocus(&self) -> Result<()> {
         com_try!({
-            let preserve = self
-                .ui
-                .get()
-                .map(|c| c.borrow().preserve_input_across_context_change)
-                .unwrap_or(true);
-            if !preserve {
-                let cid = self.client_id.get()?.get();
-                let ctrl = self.composition.get()?.borrow().clone();
-                let _ = ctrl.cancel(cid);
-                self.input.get()?.borrow_mut().cancel();
-            }
+            self.cancel_input();
             Ok(())
         })
     }
@@ -294,10 +460,21 @@ impl ITfTextLayoutSink_Impl for TextService_Impl {
     fn OnLayoutChange(
         &self,
         _pic: InRef<'_, ITfContext>,
-        _lcode: TfLayoutCode,
-        _pview: InRef<'_, windows::Win32::UI::TextServices::ITfContextView>,
+        lcode: TfLayoutCode,
+        _pview: InRef<'_, ITfContextView>,
     ) -> Result<()> {
         com_try!({
+            if lcode != TF_LC_CHANGE {
+                return Ok(());
+            }
+            let visible = self
+                .candidate_window
+                .get()
+                .map(|w| w.is_visible())
+                .unwrap_or(false);
+            if !visible {
+                return Ok(());
+            }
             let hwnd = {
                 if let Ok(ui_cell) = self.ui.get() {
                     ui_cell.borrow_mut().pending_layout_update = true;
@@ -334,6 +511,7 @@ impl ITfCompositionSink_Impl for TextService_Impl {
                     ui.pending_select = None;
                     ui.last_preview = None;
                 }
+                self.update_candidate_ui(false);
             }
             Ok(())
         })

@@ -3,7 +3,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use llm_ime_fe_core::{sanitize_diagnostic_line, should_log_diagnostic};
 use windows::Win32::Foundation::{
@@ -33,9 +32,14 @@ pub const DIAGNOSTIC_PREVIOUS_LOG_FILE_NAME: &str = "frontend-diagnostics.1.log"
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const MINI_DUMP_NORMAL: u32 = 0;
 
+struct CrashHandlerState {
+    count: u32,
+    ptr: usize,
+}
+
 static DIAGNOSTIC_MUTEX: Mutex<()> = Mutex::new(());
-static CRASH_HANDLER_COUNT: AtomicU32 = AtomicU32::new(0);
-static CRASH_HANDLER_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static CRASH_HANDLER_STATE: Mutex<CrashHandlerState> =
+    Mutex::new(CrashHandlerState { count: 0, ptr: 0 });
 
 #[repr(C)]
 struct MinidumpExceptionInformation {
@@ -190,8 +194,27 @@ fn write_minidump_internal(exception: *mut EXCEPTION_POINTERS, path: &Path) -> H
     hr
 }
 
+const SEH_SEVERITY_ERROR_MASK: u32 = 0xC000_0000;
+const SEH_CPP_EXCEPTION_CODE: u32 = 0xE06D_7363;
+
 unsafe extern "system" fn crash_filter(exception: *mut EXCEPTION_POINTERS) -> i32 {
     let _ = std::panic::catch_unwind(|| {
+        if exception.is_null() {
+            return;
+        }
+        let record = unsafe { (*exception).ExceptionRecord };
+        if record.is_null() {
+            return;
+        }
+        let code = unsafe { (*record).ExceptionCode.0 as u32 };
+        // Ignore informational/warning SEH notifications (DbgPrint, RPC, thread naming)
+        // and caught C++ `throw` (`0xE06D7363`) exceptions in the host process.
+        if (code & SEH_SEVERITY_ERROR_MASK) != SEH_SEVERITY_ERROR_MASK
+            || code == SEH_CPP_EXCEPTION_CODE
+        {
+            return;
+        }
+
         let sid = current_process_session_id().unwrap_or(0);
         let pid = unsafe { GetCurrentProcessId() };
         let ticks = unsafe { GetTickCount64() };
@@ -201,25 +224,40 @@ unsafe extern "system" fn crash_filter(exception: *mut EXCEPTION_POINTERS) -> i3
     EXCEPTION_CONTINUE_SEARCH
 }
 
+/// Installs the vectored crash dump handler when `LLM_IME_CRASH_DUMP=1`,
+/// returning `true` if a reference was acquired on `CRASH_HANDLER_STATE`.
+pub(crate) fn install_crash_dump_handler_tracked() -> bool {
+    if std::env::var("LLM_IME_CRASH_DUMP").ok().as_deref() != Some("1") {
+        return false;
+    }
+    let mut state = CRASH_HANDLER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.count == 0 {
+        let handle = unsafe { AddVectoredExceptionHandler(1, Some(crash_filter)) };
+        if handle.is_null() {
+            return false;
+        }
+        state.ptr = handle as usize;
+        state.count = 1;
+    } else {
+        state.count = state.count.saturating_add(1);
+    }
+    true
+}
+
 /// Installs the vectored crash dump handler when `LLM_IME_CRASH_DUMP=1`.
 pub fn install_crash_dump_handler_if_enabled() {
-    if std::env::var("LLM_IME_CRASH_DUMP").ok().as_deref() != Some("1") {
-        return;
-    }
-    if CRASH_HANDLER_COUNT.fetch_add(1, Ordering::AcqRel) == 0 {
-        let handle = unsafe { AddVectoredExceptionHandler(1, Some(crash_filter)) };
-        CRASH_HANDLER_PTR.store(handle, Ordering::Release);
-    }
+    let _ = install_crash_dump_handler_tracked();
 }
 
 /// Removes the vectored crash dump handler if installed.
 pub fn remove_crash_dump_handler() {
-    let prev = CRASH_HANDLER_COUNT.load(Ordering::Acquire);
-    if prev == 0 {
+    let mut state = CRASH_HANDLER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.count == 0 {
         return;
     }
-    if CRASH_HANDLER_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
-        let handle = CRASH_HANDLER_PTR.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    state.count -= 1;
+    if state.count == 0 {
+        let handle = std::mem::replace(&mut state.ptr, 0) as *mut c_void;
         if !handle.is_null() {
             unsafe {
                 let _ = RemoveVectoredExceptionHandler(handle);

@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::com_try;
 use crate::dll_state::ModuleRefGuard;
 use crate::tsf::guids::GUID_DISPLAY_ATTRIBUTE;
 use windows::Win32::Foundation::{
@@ -33,42 +34,46 @@ impl Default for DisplayAttributeInfo {
 
 impl ITfDisplayAttributeInfo_Impl for DisplayAttributeInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(GUID_DISPLAY_ATTRIBUTE)
+        com_try!(Ok(GUID_DISPLAY_ATTRIBUTE))
     }
 
     fn GetDescription(&self) -> Result<BSTR> {
-        let wide = llm_ime_proto::utf8_to_wide_strict("LLM IME inline preedit");
-        Ok(BSTR::from_wide(&wide))
+        com_try!({
+            let wide = llm_ime_proto::utf8_to_wide_strict("LLM IME inline preedit");
+            Ok(BSTR::from_wide(&wide))
+        })
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
-        if pda.is_null() {
-            return Err(Error::from_hresult(E_POINTER));
-        }
-        let none_color = TF_DA_COLOR {
-            r#type: TF_CT_NONE,
-            Anonymous: Default::default(),
-        };
-        unsafe {
-            *pda = TF_DISPLAYATTRIBUTE {
-                crText: none_color,
-                crBk: none_color,
-                lsStyle: TF_LS_SOLID,
-                fBoldLine: false.into(),
-                crLine: none_color,
-                bAttr: TF_ATTR_INPUT,
+        com_try!({
+            if pda.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let none_color = TF_DA_COLOR {
+                r#type: TF_CT_NONE,
+                Anonymous: Default::default(),
             };
-        }
-        Ok(())
+            unsafe {
+                *pda = TF_DISPLAYATTRIBUTE {
+                    crText: none_color,
+                    crBk: none_color,
+                    lsStyle: TF_LS_SOLID,
+                    fBoldLine: false.into(),
+                    crLine: none_color,
+                    bAttr: TF_ATTR_INPUT,
+                };
+            }
+            Ok(())
+        })
     }
 
     fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
-        Err(Error::from_hresult(E_NOTIMPL))
+        com_try!(Err(Error::from_hresult(E_NOTIMPL)))
     }
 
     fn Reset(&self) -> Result<()> {
-        Ok(())
+        com_try!(Ok(()))
     }
 }
 
@@ -102,8 +107,10 @@ impl Default for DisplayAttributeEnum {
 
 impl IEnumTfDisplayAttributeInfo_Impl for DisplayAttributeEnum_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        let idx = self.index.load(Ordering::Acquire);
-        Ok(DisplayAttributeEnum::with_index(idx).into())
+        com_try!({
+            let idx = self.index.load(Ordering::Acquire);
+            Ok(DisplayAttributeEnum::with_index(idx).into())
+        })
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -113,55 +120,69 @@ impl IEnumTfDisplayAttributeInfo_Impl for DisplayAttributeEnum_Impl {
         rginfo: *mut Option<ITfDisplayAttributeInfo>,
         pcfetched: *mut u32,
     ) -> Result<()> {
-        if rginfo.is_null() || ulcount == 0 {
+        com_try!({
+            if rginfo.is_null() {
+                if !pcfetched.is_null() {
+                    unsafe { *pcfetched = 0 };
+                }
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            if pcfetched.is_null() && ulcount > 1 {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            if ulcount == 0 {
+                if !pcfetched.is_null() {
+                    unsafe { *pcfetched = 0 };
+                }
+                return Ok(());
+            }
+
+            let mut produced = 0u32;
+            if self.index.load(Ordering::Acquire) == 0
+                && self
+                    .index
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let item: ITfDisplayAttributeInfo = DisplayAttributeInfo::new().into();
+                unsafe {
+                    rginfo.write(Some(item));
+                }
+                produced = 1;
+            }
+
             if !pcfetched.is_null() {
-                unsafe { *pcfetched = 0 };
+                unsafe { *pcfetched = produced };
             }
-            return Err(Error::from_hresult(E_POINTER));
-        }
-
-        let mut produced = 0u32;
-        if self.index.load(Ordering::Acquire) == 0
-            && ulcount > 0
-            && self
-                .index
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let item: ITfDisplayAttributeInfo = DisplayAttributeInfo::new().into();
-            unsafe {
-                rginfo.write(Some(item));
+            if produced == ulcount {
+                Ok(())
+            } else {
+                Err(Error::from_hresult(S_FALSE))
             }
-            produced = 1;
-        }
-
-        if !pcfetched.is_null() {
-            unsafe { *pcfetched = produced };
-        }
-        if produced == ulcount {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(S_FALSE))
-        }
+        })
     }
 
     fn Reset(&self) -> Result<()> {
-        self.index.store(0, Ordering::Release);
-        Ok(())
+        com_try!({
+            self.index.store(0, Ordering::Release);
+            Ok(())
+        })
     }
 
     fn Skip(&self, ulcount: u32) -> Result<()> {
-        if ulcount == 0 {
-            return Ok(());
-        }
-        if self.index.swap(1, Ordering::AcqRel) != 0 {
-            return Err(Error::from_hresult(S_FALSE));
-        }
-        if ulcount == 1 {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(S_FALSE))
-        }
+        com_try!({
+            if ulcount == 0 {
+                return Ok(());
+            }
+            if self.index.swap(1, Ordering::AcqRel) != 0 {
+                return Err(Error::from_hresult(S_FALSE));
+            }
+            if ulcount == 1 {
+                Ok(())
+            } else {
+                Err(Error::from_hresult(S_FALSE))
+            }
+        })
     }
 }
 

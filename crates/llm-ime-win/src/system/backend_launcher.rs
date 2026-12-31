@@ -11,7 +11,7 @@ use llm_ime_proto::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, E_FAIL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_TIMEOUT, HANDLE, S_OK,
-    WAIT_OBJECT_0,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -294,7 +294,8 @@ impl LaunchMutexGuard {
         if handle.is_invalid() {
             return None;
         }
-        if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
             unsafe {
                 let _ = CloseHandle(handle);
             }

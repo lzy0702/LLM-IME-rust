@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(non_snake_case)]
 
 use core::ffi::c_void;
 
@@ -18,7 +19,7 @@ pub unsafe extern "system" fn DllMain(
     reason: u32,
     _reserved: *mut c_void,
 ) -> i32 {
-    match reason {
+    let _ = std::panic::catch_unwind(|| match reason {
         DLL_PROCESS_ATTACH => {
             set_dll_instance(instance);
             let _ = unsafe { DisableThreadLibraryCalls(instance) };
@@ -27,7 +28,7 @@ pub unsafe extern "system" fn DllMain(
             set_dll_instance(HMODULE::default());
         }
         _ => {}
-    }
+    });
     1
 }
 
@@ -47,14 +48,16 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     object: *mut *mut c_void,
 ) -> HRESULT {
-    if object.is_null() {
-        return windows::Win32::Foundation::E_POINTER;
-    }
-    unsafe { *object = core::ptr::null_mut() };
-    if clsid.is_null() || riid.is_null() {
-        return windows::Win32::Foundation::E_POINTER;
-    }
-    unsafe { dll_get_class_object(&*clsid, &*riid, object) }
+    llm_ime_win::com_try_hr!({
+        if object.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        unsafe { *object = core::ptr::null_mut() };
+        if clsid.is_null() || riid.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        unsafe { dll_get_class_object(&*clsid, &*riid, object) }
+    })
 }
 
 /// # Safety

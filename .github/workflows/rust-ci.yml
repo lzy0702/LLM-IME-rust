@@ -49,7 +49,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build, stage, gate, and test (x64)
+      - name: Build, gate, and test (x64, legacy-cpp-backend)
+        run: |
+          pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture x64 -LegacyCppBackend -SkipTests
+          cargo test -p llm-ime-win --features legacy-cpp-backend
+
+      - name: Build, stage, gate, and test (x64, default LIM2)
         run: pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture x64
 
       - name: Build, stage, and gate (x86, SkipTests)

@@ -136,6 +136,17 @@ fn uiless_get_page_index_null_zero_and_uia_use_after_destroy_returns_element_not
         let _ = SafeArrayDestroy(sa);
     }
 
+    // Verify CandidateWindow::set_selection_callback forwards to UIA ISelectionItemProvider::Select.
+    let selected_via_uia = std::rc::Rc::new(Cell::new(None::<usize>));
+    let selected_cb = std::rc::Rc::clone(&selected_via_uia);
+    window.set_selection_callback(move |idx| {
+        selected_cb.set(Some(idx));
+    });
+    unsafe {
+        child_item.Select().expect("UIA Select before destroy");
+    }
+    assert_eq!(selected_via_uia.get(), Some(0));
+
     window.destroy();
 
     let unavailable = HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32);
@@ -153,6 +164,25 @@ fn uiless_get_page_index_null_zero_and_uia_use_after_destroy_returns_element_not
         let sel_err = child_item.Select().unwrap_err().code();
         assert_eq!(sel_err, unavailable);
     }
+
+    // Verify create() after destroy() recreates a live CandidateAccessibilityRoot with callbacks intact.
+    selected_via_uia.set(None);
+    window.create(None).expect("recreate window after destroy");
+    window.set_content(sample_content());
+    let recreated_root: IRawElementProviderSimple = window.accessibility_root().to_interface();
+    let recreated_frag: IRawElementProviderFragment = recreated_root.cast().expect("Fragment");
+    let recreated_child = unsafe {
+        recreated_frag
+            .Navigate(NavigateDirection_FirstChild)
+            .expect("Navigate(FirstChild) after recreate")
+    };
+    let recreated_item: ISelectionItemProvider =
+        recreated_child.cast().expect("ISelectionItemProvider");
+    unsafe {
+        recreated_item.Select().expect("UIA Select after recreate");
+    }
+    assert_eq!(selected_via_uia.get(), Some(0));
+    window.destroy();
 }
 
 #[implement(ITfLangBarItemSink, Agile = false)]

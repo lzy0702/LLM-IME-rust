@@ -1,9 +1,9 @@
 use std::ffi::c_void;
 
-use crate::com_try_hr;
 use crate::dll_state::{module_add_ref, module_ref_count, module_release, ModuleRefGuard};
 use crate::tsf::guids::GUID_TEXT_SERVICE_CLSID;
 use crate::tsf::text_service::TextService;
+use crate::{com_try, com_try_hr};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_POINTER, S_FALSE, S_OK,
 };
@@ -38,29 +38,33 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> Result<()> {
-        if ppvobject.is_null() {
-            return Err(Error::from_hresult(E_POINTER));
-        }
-        unsafe { *ppvobject = std::ptr::null_mut() };
-        if riid.is_null() {
-            return Err(Error::from_hresult(E_POINTER));
-        }
-        if !punkouter.is_null() {
-            return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
-        }
+        com_try!({
+            if ppvobject.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            unsafe { *ppvobject = std::ptr::null_mut() };
+            if riid.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            if !punkouter.is_null() {
+                return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
+            }
 
-        let service: ITfTextInputProcessorEx = TextService::new().into();
-        let hr = unsafe { service.query(riid, ppvobject) };
-        hr.ok()
+            let service: ITfTextInputProcessorEx = TextService::new().into();
+            let hr = unsafe { service.query(riid, ppvobject) };
+            hr.ok()
+        })
     }
 
     fn LockServer(&self, flock: BOOL) -> Result<()> {
-        if flock.as_bool() {
-            module_add_ref();
-        } else {
-            module_release();
-        }
-        Ok(())
+        com_try!({
+            if flock.as_bool() {
+                module_add_ref();
+            } else {
+                module_release();
+            }
+            Ok(())
+        })
     }
 }
 

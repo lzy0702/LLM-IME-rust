@@ -211,13 +211,16 @@ fn appcontainer_frontend_rx_acl_grants_only_frontend_dir() {
     let frontend_after = query_file_dacl_sddl(&frontend);
     let data_after = query_file_dacl_sddl(&data);
 
+    let has_appcontainer_ace =
+        |sddl: &str| sddl.contains(";AC)") || sddl.contains("S-1-15-2-1");
+
     assert!(
-        frontend_after.contains("S-1-15-2-1") && frontend_after.contains("AC"),
-        "expected AppContainer ACE on frontend dir, got: {frontend_after}"
+        has_appcontainer_ace(&frontend_after),
+        "expected AppContainer ACE (;AC) or S-1-15-2-1) on frontend dir, got: {frontend_after}"
     );
     assert!(
-        !data_after.contains("S-1-15-2-1"),
-        "data dir must NOT receive S-1-15-2-1 ACE: {data_after}"
+        !has_appcontainer_ace(&data_after),
+        "data dir must NOT receive AppContainer ACE (;AC) or S-1-15-2-1): {data_after}"
     );
     assert_eq!(data_before, data_after, "data dir DACL must remain untouched");
 

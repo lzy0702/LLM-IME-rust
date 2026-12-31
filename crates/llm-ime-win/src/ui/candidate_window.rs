@@ -2,6 +2,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 type SelectionCallback = Rc<dyn Fn(usize)>;
 type PageCallback = Rc<dyn Fn(bool)>;
@@ -46,22 +48,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CHILDID_SELF, CREATESTRUCTW, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE,
-    EVENT_OBJECT_IME_SHOW, GWLP_HWNDPARENT, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    MA_NOACTIVATE, OBJID_CLIENT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_PAINT, WM_SETCURSOR, WM_SIZE, WINDOW_LONG_PTR_INDEX, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CHILDID_SELF, CREATESTRUCTW, EVENT_OBJECT_IME_CHANGE,
+    EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GWLP_HWNDPARENT, GWLP_USERDATA, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MA_NOACTIVATE, OBJID_CLIENT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_LONG_PTR_INDEX, WM_APP,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{w, ComObject, Error, HRESULT, PCWSTR, Result};
 
-use crate::ui::accessibility::CandidateAccessibilityRoot;
+use crate::sta_cell::StaCell;
+use crate::ui::accessibility::{CandidateAccessibilityRoot, UiaSelectionCallback};
 use crate::ui::caret_position::get_input_pane_rect;
 use crate::wndproc_try;
 
 const UIA_ROOT_OBJECT_ID: i32 = -25; // UiaRootObjectId
+const WM_UIA_SELECT: u32 = WM_APP + 43;
 
 pub const CANDIDATE_WINDOW_CLASS: &str = "LlmImeCandidateWindow";
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -169,6 +173,7 @@ struct CandidateWindowInner {
     // Scalar state stored in `Cell` so no `RefCell` borrow is ever held across
     // external Win32 calls or user callbacks.
     hwnd_raw: Cell<isize>,
+    hwnd_atomic: Arc<AtomicIsize>,
     dpi: Cell<u32>,
     visible: Cell<bool>,
     scroll_offset: Cell<f32>,
@@ -208,6 +213,7 @@ impl CandidateWindowInner {
     fn new() -> Self {
         Self {
             hwnd_raw: Cell::new(0),
+            hwnd_atomic: Arc::new(AtomicIsize::new(0)),
             dpi: Cell::new(96),
             visible: Cell::new(false),
             scroll_offset: Cell::new(0.0),
@@ -238,6 +244,33 @@ impl CandidateWindowInner {
             d2d: RefCell::new(D2dResources::default()),
             uia_root: RefCell::new(CandidateAccessibilityRoot::new(None)),
         }
+    }
+
+    fn make_uia_selection_callback(inner: &Rc<Self>) -> UiaSelectionCallback {
+        let sta_weak = StaCell::new(Rc::downgrade(inner));
+        let hwnd_atomic = Arc::clone(&inner.hwnd_atomic);
+        Arc::new(move |idx: usize| {
+            if let Ok(weak) = sta_weak.get() {
+                if let Some(rc_inner) = weak.upgrade() {
+                    let cb = rc_inner.selection_callback.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb(idx);
+                    }
+                }
+                return;
+            }
+            let raw = hwnd_atomic.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw as *mut std::ffi::c_void)),
+                        WM_UIA_SELECT,
+                        WPARAM(idx),
+                        LPARAM(0),
+                    );
+                }
+            }
+        })
     }
 
     fn hwnd(&self) -> Option<HWND> {
@@ -756,6 +789,13 @@ impl CandidateWindowInner {
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_UIA_SELECT => {
+                let cb = self.selection_callback.borrow().clone();
+                if let Some(cb) = cb {
+                    cb(wparam.0);
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 let w = loword(lparam.0 as usize) as u32;
                 let h = hiword(lparam.0 as usize) as u32;
@@ -1099,7 +1139,19 @@ impl CandidateWindow {
             )?
         };
         self.inner.hwnd_raw.set(hwnd.0 as isize);
-        self.inner.uia_root.borrow().set_hwnd(Some(hwnd));
+        self.inner.hwnd_atomic.store(hwnd.0 as isize, Ordering::Release);
+        if self.inner.uia_root.borrow().is_destroyed() {
+            let new_root = CandidateAccessibilityRoot::new(Some(hwnd));
+            if self.inner.selection_callback.borrow().is_some() {
+                let uia_cb = CandidateWindowInner::make_uia_selection_callback(&self.inner);
+                new_root.set_selection_callback(Some(uia_cb));
+            }
+            let content_snapshot = self.inner.content.borrow().clone();
+            CandidateAccessibilityRoot::set_content(&new_root, content_snapshot);
+            *self.inner.uia_root.borrow_mut() = new_root;
+        } else {
+            self.inner.uia_root.borrow().set_hwnd(Some(hwnd));
+        }
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         self.inner.dpi.set(dpi);
         self.inner.ensure_layout(0.0)
@@ -1138,8 +1190,18 @@ impl CandidateWindow {
         }
     }
 
+    pub fn layout_mode(&self) -> CandidateLayoutMode {
+        self.inner.content.borrow().layout_mode
+    }
+
+    pub fn has_items(&self) -> bool {
+        !self.inner.content.borrow().items.is_empty()
+    }
+
     pub fn set_selection_callback(&self, cb: impl Fn(usize) + 'static) {
         *self.inner.selection_callback.borrow_mut() = Some(Rc::new(cb));
+        let uia_cb = CandidateWindowInner::make_uia_selection_callback(&self.inner);
+        self.inner.uia_root.borrow().set_selection_callback(Some(uia_cb));
     }
 
     pub fn set_page_callback(&self, cb: impl Fn(bool) + 'static) {
@@ -1332,6 +1394,7 @@ impl CandidateWindow {
 
     pub fn destroy(&self) {
         self.inner.last_valid_caret.set(None);
+        self.inner.hwnd_atomic.store(0, Ordering::Release);
         {
             let root = self.inner.uia_root.borrow().clone();
             CandidateAccessibilityRoot::disconnect(&root);

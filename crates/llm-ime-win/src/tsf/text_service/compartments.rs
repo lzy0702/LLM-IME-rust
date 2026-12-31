@@ -13,7 +13,7 @@ use crate::com_try;
 use crate::sta_cell::StaCell;
 use crate::tsf::text_service::{TextService, TextService_Impl, TF_INVALID_COOKIE};
 
-fn read_compartment_i4(mgr: &ITfCompartmentMgr, guid: &GUID) -> Option<i32> {
+pub(crate) fn read_compartment_i4(mgr: &ITfCompartmentMgr, guid: &GUID) -> Option<i32> {
     let comp = unsafe { mgr.GetCompartment(guid) }.ok()?;
     let var = unsafe { comp.GetValue() }.ok()?;
     let vt = unsafe { var.Anonymous.Anonymous.vt };
@@ -60,39 +60,46 @@ fn unadvise_one(mgr: &ITfCompartmentMgr, guid: &GUID, cookie_cell: &StaCell<Cell
 
 pub(crate) fn advise_compartments(this: &TextService_Impl, thread_mgr: &ITfThreadMgr) {
     let service = this.self_service();
-    let Ok(mgr) = thread_mgr.cast::<ITfCompartmentMgr>() else {
+    let mgr = unsafe { thread_mgr.GetGlobalCompartment() }
+        .ok()
+        .or_else(|| thread_mgr.cast::<ITfCompartmentMgr>().ok());
+    if let Some(conv_mgr) = mgr.as_ref() {
+        if let Some(orig) =
+            read_compartment_i4(conv_mgr, &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+        {
+            if let Ok(c) = service.original_conversion_mode.get() {
+                c.set(orig);
+            }
+            if let Ok(h) = service.has_original_conversion_mode.get() {
+                h.set(true);
+            }
+        }
+    }
+
+    let Ok(tm_mgr) = thread_mgr.cast::<ITfCompartmentMgr>() else {
         return;
     };
-    if let Some(orig) = read_compartment_i4(&mgr, &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
-        if let Ok(c) = service.original_conversion_mode.get() {
-            c.set(orig);
-        }
-        if let Ok(h) = service.has_original_conversion_mode.get() {
-            h.set(true);
-        }
-    }
     let sink: ITfCompartmentEventSink = this.to_interface();
-    {
-        advise_one(
-            &mgr,
-            &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-            &sink,
-            &service.open_close_cookie,
-        );
-        advise_one(
-            &mgr,
-            &GUID_COMPARTMENT_KEYBOARD_DISABLED,
-            &sink,
-            &service.disabled_cookie,
-        );
-        advise_one(
-            &mgr,
-            &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-            &sink,
-            &service.conversion_cookie,
-        );
-    }
+    advise_one(
+        &tm_mgr,
+        &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+        &sink,
+        &service.open_close_cookie,
+    );
+    advise_one(
+        &tm_mgr,
+        &GUID_COMPARTMENT_KEYBOARD_DISABLED,
+        &sink,
+        &service.disabled_cookie,
+    );
+    advise_one(
+        &tm_mgr,
+        &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+        &sink,
+        &service.conversion_cookie,
+    );
     sync_from_compartment(service, &GUID_COMPARTMENT_KEYBOARD_DISABLED);
+    sync_from_compartment(service, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
 }
 
 pub(crate) fn unadvise_compartments(service: &TextService, thread_mgr: &ITfThreadMgr) {
@@ -134,7 +141,10 @@ pub(crate) fn restore_conversion_mode(
         .get()
         .map(|c| c.get())
         .unwrap_or(0);
-    if let Ok(mgr) = thread_mgr.cast::<ITfCompartmentMgr>() {
+    let mgr = unsafe { thread_mgr.GetGlobalCompartment() }
+        .ok()
+        .or_else(|| thread_mgr.cast::<ITfCompartmentMgr>().ok());
+    if let Some(mgr) = mgr {
         if let Ok(comp) =
             unsafe { mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
         {
@@ -153,7 +163,10 @@ pub(crate) fn sync_conversion_mode(service: &TextService, tid: u32, ascii_mode: 
     let Some(thread_mgr) = tm else {
         return;
     };
-    let Ok(mgr) = thread_mgr.cast::<ITfCompartmentMgr>() else {
+    let mgr = unsafe { thread_mgr.GetGlobalCompartment() }
+        .ok()
+        .or_else(|| thread_mgr.cast::<ITfCompartmentMgr>().ok());
+    let Some(mgr) = mgr else {
         return;
     };
     let current = read_compartment_i4(&mgr, &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
@@ -185,20 +198,34 @@ pub(crate) fn sync_from_compartment(service: &TextService, guid: &GUID) {
         if let Ok(c) = service.keyboard_disabled.get() {
             c.set(disabled);
         }
+        let open = read_compartment_i4(&mgr, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)
+            .map(|v| v != 0)
+            .unwrap_or(true);
         if let Ok(input_cell) = service.input.get() {
-            input_cell.borrow_mut().set_enabled(!disabled);
+            input_cell.borrow_mut().set_enabled(open && !disabled);
+        }
+        if disabled {
+            service.cancel_input();
         }
     } else if *guid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
-        let open = read_compartment_i4(&mgr, guid).unwrap_or(1) != 0;
+        let open = read_compartment_i4(&mgr, guid).map(|v| v != 0).unwrap_or(true);
+        let disabled = service
+            .keyboard_disabled
+            .get()
+            .map(|c| c.get())
+            .unwrap_or(false);
         if let Ok(input_cell) = service.input.get() {
-            input_cell.borrow_mut().set_ascii_mode(!open);
+            input_cell.borrow_mut().set_enabled(open && !disabled);
         }
-        if let Ok(ui_cell) = service.ui.get() {
-            ui_cell.borrow_mut().langbar_state.ascii_mode = !open;
+        if !open {
+            service.cancel_input();
         }
         service.notify_langbar_sink();
     } else if *guid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
-        if let Some(mode) = read_compartment_i4(&mgr, guid) {
+        let conv_mgr = unsafe { thread_mgr.GetGlobalCompartment() }
+            .ok()
+            .unwrap_or(mgr);
+        if let Some(mode) = read_compartment_i4(&conv_mgr, guid) {
             let ascii = (mode as u32 & TF_CONVERSIONMODE_NATIVE) == 0;
             if let Ok(input_cell) = service.input.get() {
                 input_cell.borrow_mut().set_ascii_mode(ascii);
