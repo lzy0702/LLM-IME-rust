@@ -6,6 +6,7 @@ members = [
     "crates/llm-ime-be-core",
     "crates/llm-ime-win",
     "apps/ime-rs",
+    "apps/backend-rs",
 ]
 default-members = [
     "crates/llm-ime-proto",

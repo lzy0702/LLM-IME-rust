@@ -1,0 +1,22 @@
+[package]
+name = "llm-ime-backend"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["llama-ffi"]
+llama-ffi = []
+
+[dependencies]
+axum = "0.8"
+http = "1"
+llm-ime-be-core = { path = "../../crates/llm-ime-be-core" }
+llm-ime-proto = { path = "../../crates/llm-ime-proto" }
+serde.workspace = true
+serde_json.workspace = true
+socket2 = "0.5"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tower = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
