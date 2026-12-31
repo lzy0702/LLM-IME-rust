@@ -67,7 +67,30 @@ fn current_rss_mb() -> f64 {
         }
         0.0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        };
+        if ok != 0 {
+            (counters.WorkingSetSize as f64) / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     {
         0.0
     }
@@ -590,8 +613,14 @@ fn real_model_chat_template_and_context_25pct_retention() {
         // Use ctx 1024 so a ~10.6KB CJK commit crosses the 90% trim threshold.
         // Also verifies GGUF models with large tokenizer.chat_template (e.g. MiniCPM5 9,062 bytes)
         // tokenize the system prompt cleanly (> 0 context tokens) and decode candidates normally.
-        let model_bytes = fs::read(&model).unwrap_or_default();
-        let has_chat_template_key = model_bytes
+        use std::io::Read;
+        let mut model_prefix = Vec::new();
+        fs::File::open(&model)
+            .unwrap_or_else(|e| panic!("LLM_IME_GATE_MODEL missing or unreadable ({}): {e}", model.display()))
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut model_prefix)
+            .unwrap_or_else(|e| panic!("failed reading GGUF header ({}): {e}", model.display()));
+        let has_chat_template_key = model_prefix
             .windows(b"tokenizer.chat_template".len())
             .any(|w| w == b"tokenizer.chat_template");
         println!(
@@ -599,7 +628,7 @@ fn real_model_chat_template_and_context_25pct_retention() {
             model.display()
         );
         assert!(
-            !model_bytes.is_empty(),
+            !model_prefix.is_empty(),
             "LLM_IME_GATE_MODEL is missing or empty: {}",
             model.display()
         );
