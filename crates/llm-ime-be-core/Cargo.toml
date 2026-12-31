@@ -1,0 +1,11 @@
+[package]
+name = "llm-ime-be-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+indexmap = "2"
+llm-ime-proto = { path = "../llm-ime-proto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
