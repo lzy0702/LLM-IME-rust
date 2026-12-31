@@ -36,7 +36,9 @@ use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleExW;
-use windows::Win32::UI::Accessibility::NotifyWinEvent;
+use windows::Win32::UI::Accessibility::{
+    IRawElementProviderSimple, NotifyWinEvent, UiaReturnRawElementProvider,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -48,15 +50,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, CHILDID_SELF, CREATESTRUCTW, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE,
     EVENT_OBJECT_IME_SHOW, GWLP_HWNDPARENT, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     MA_NOACTIVATE, OBJID_CLIENT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
-use windows_core::{w, Error, HRESULT, PCWSTR, Result};
+use windows_core::{w, ComObject, Error, HRESULT, PCWSTR, Result};
 
+use crate::ui::accessibility::CandidateAccessibilityRoot;
 use crate::ui::caret_position::get_input_pane_rect;
 use crate::wndproc_try;
+
+const UIA_ROOT_OBJECT_ID: i32 = -25; // UiaRootObjectId
 
 pub const CANDIDATE_WINDOW_CLASS: &str = "LlmImeCandidateWindow";
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -196,6 +201,7 @@ struct CandidateWindowInner {
     layout: RefCell<CandidateLayout>,
     item_text: RefCell<Vec<String>>,
     d2d: RefCell<D2dResources>,
+    uia_root: RefCell<ComObject<CandidateAccessibilityRoot>>,
 }
 
 impl CandidateWindowInner {
@@ -230,6 +236,7 @@ impl CandidateWindowInner {
             layout: RefCell::new(CandidateLayout::default()),
             item_text: RefCell::new(Vec::new()),
             d2d: RefCell::new(D2dResources::default()),
+            uia_root: RefCell::new(CandidateAccessibilityRoot::new(None)),
         }
     }
 
@@ -405,7 +412,13 @@ impl CandidateWindowInner {
         );
 
         *self.item_text.borrow_mut() = texts;
-        *self.layout.borrow_mut() = new_layout;
+        *self.layout.borrow_mut() = new_layout.clone();
+        self.uia_root.borrow().set_layout(
+            new_layout,
+            self.dpi.get(),
+            self.scroll_offset.get(),
+            self.viewport_height.get(),
+        );
         self.layout_max_width.set(target_max_width);
         self.layout_dirty.set(false);
         self.layout_rebuild_count
@@ -912,6 +925,13 @@ impl CandidateWindowInner {
                 }
                 LRESULT(1)
             }
+            WM_GETOBJECT => {
+                if lparam.0 as i32 == UIA_ROOT_OBJECT_ID {
+                    let simple: IRawElementProviderSimple = self.uia_root.borrow().to_interface();
+                    return unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &simple) };
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_NCDESTROY => {
                 self.d2d.borrow_mut().discard_render_target();
                 self.visible.set(false);
@@ -1067,6 +1087,7 @@ impl CandidateWindow {
             )?
         };
         self.inner.hwnd_raw.set(hwnd.0 as isize);
+        self.inner.uia_root.borrow().set_hwnd(Some(hwnd));
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         self.inner.dpi.set(dpi);
         self.inner.ensure_layout(0.0)
@@ -1114,12 +1135,14 @@ impl CandidateWindow {
     }
 
     pub fn set_content(&self, content: CandidateWindowContent) {
-        *self.inner.content.borrow_mut() = content;
+        *self.inner.content.borrow_mut() = content.clone();
         self.inner.hover_index.set(None);
         self.inner.scroll_offset.set(0.0);
         self.inner.viewport_height.set(0.0);
         self.inner.layout_dirty.set(true);
         self.inner.content_changed.set(true);
+        let root = self.inner.uia_root.borrow().clone();
+        CandidateAccessibilityRoot::set_content(&root, content);
         if let Some(hwnd) = self.inner.hwnd() {
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1297,6 +1320,10 @@ impl CandidateWindow {
 
     pub fn destroy(&self) {
         self.inner.last_valid_caret.set(None);
+        {
+            let root = self.inner.uia_root.borrow().clone();
+            CandidateAccessibilityRoot::disconnect(&root);
+        }
         if let Some(hwnd) = self.inner.hwnd() {
             self.hide();
             unsafe {
@@ -1307,6 +1334,10 @@ impl CandidateWindow {
         self.inner.hwnd_raw.set(0);
         self.inner.visible.set(false);
         self.inner.placement_valid.set(false);
+    }
+
+    pub fn accessibility_root(&self) -> ComObject<CandidateAccessibilityRoot> {
+        self.inner.uia_root.borrow().clone()
     }
 
     pub fn render(&self) -> Result<()> {
