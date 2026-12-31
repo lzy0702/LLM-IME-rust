@@ -831,3 +831,78 @@ async fn windows_lim2_named_pipe_allows_medium_il_patch_settings_after_first_rea
     drop(cr);
     listener_task.abort();
 }
+
+#[tokio::test]
+async fn empty_session_id_normalizes_to_default_in_welcome_and_cancel_map() {
+    let dir = temp_test_dir("empty_sid");
+    let _cleanup = DirCleanup(dir.clone());
+    let (core, hub) = build_test_core(&dir, build_test_engine());
+    let cancel_map = Arc::new(SessionCancelMap::new());
+
+    // SessionCancelMap unifies "" and "default".
+    cancel_map.advance_watermark("", 7);
+    assert_eq!(
+        cancel_map.watermark_for("default").load(Ordering::Acquire),
+        7
+    );
+    cancel_map.advance_watermark("default", 9);
+    assert_eq!(cancel_map.watermark_for("").load(Ordering::Acquire), 9);
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server);
+    let (mut cr, mut cw) = tokio::io::split(client);
+
+    let server_task = tokio::spawn(serve_lim2_connection(
+        sr,
+        sw,
+        ClientTrust::MediumOrHigher,
+        Arc::clone(&core),
+        Arc::clone(&hub),
+        Arc::clone(&cancel_map),
+    ));
+
+    send_client_frame(
+        &mut cw,
+        1,
+        ClientMsg::Hello {
+            proto_ver: LIM2_PROTO_VERSION,
+            session_id: String::new(),
+            warmup: true,
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 1).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Welcome { session_id, .. }),
+            ..
+        } => {
+            assert_eq!(session_id, "default");
+        }
+        other => panic!("expected Welcome with session_id == 'default', got {other:?}"),
+    }
+
+    // Generation <= 9 on "default" (set via "" watermark) is pre-cancelled.
+    send_client_frame(
+        &mut cw,
+        2,
+        ClientMsg::QueryCandidates {
+            session_id: "default".to_owned(),
+            generation: 9,
+            raw_keys: "nihao".to_owned(),
+            limit: 9,
+        },
+    )
+    .await;
+    assert!(matches!(
+        read_response_for(&mut cr, 2).await,
+        ServerFrame::Response {
+            result: Ok(ServerResp::Cancelled { generation: 9 }),
+            ..
+        }
+    ));
+
+    drop(cw);
+    drop(cr);
+    let _ = server_task.await;
+}
+

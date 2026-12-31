@@ -30,6 +30,10 @@ jobs:
           cargo test -p llm-ime-llama --no-default-features
           cargo test -p llm-ime-backend --no-default-features
 
+      - name: Backend Windows MSVC clippy (default FFI features)
+        run: |
+          cargo clippy -p llm-ime-llama -p llm-ime-backend --lib --bins --tests --target x86_64-pc-windows-msvc -- -D warnings
+
       - name: Backend Windows MSVC clippy (no default FFI features)
         run: |
           cargo clippy -p llm-ime-llama --no-default-features --lib --tests --target x86_64-pc-windows-msvc -- -D warnings

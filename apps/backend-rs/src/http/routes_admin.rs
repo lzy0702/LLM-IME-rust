@@ -593,9 +593,9 @@ pub(crate) fn ranked_candidates_to_json(cands: &[RankedCandidate]) -> Value {
             map.insert("word".to_owned(), Value::String(c.word.clone()));
             map.insert("score".to_owned(), json!(c.score));
             map.insert("pinyin".to_owned(), json!(c.pinyin));
-            map.insert("remainKeys".to_owned(), json!(c.remain_keys));
+            map.insert("remainkeys".to_owned(), json!(c.remain_keys));
             map.insert("preedit".to_owned(), Value::String(c.preedit.clone()));
-            map.insert("consumedKeys".to_owned(), json!(c.consumed_keys));
+            map.insert("consumedkeys".to_owned(), json!(c.consumed_keys));
             if let Some(p) = c.model_prob {
                 map.insert("modelProb".to_owned(), json!(p));
             }
@@ -605,7 +605,7 @@ pub(crate) fn ranked_candidates_to_json(cands: &[RankedCandidate]) -> Value {
             Value::Object(map)
         })
         .collect();
-    Value::Array(items)
+    json!({ "candidates": items })
 }
 
 pub async fn post_candidates<E: InferenceEngine + 'static>(
@@ -639,6 +639,7 @@ pub async fn post_commit<E: InferenceEngine + 'static>(
     }
     let is_new = field_bool(&obj, "new", true);
     let update = field_bool(&obj, "update", false);
+    let learn = field_bool(&obj, "learn", true);
     let st = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
         st.backend.commit(CommitReq {
@@ -646,7 +647,7 @@ pub async fn post_commit<E: InferenceEngine + 'static>(
             text,
             is_new,
             update,
-            learn: true,
+            learn,
         })
     })
     .await;

@@ -367,6 +367,17 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
         "POST",
         "/api/commit",
         &[],
+        &json!({ "text": "临时上文词", "new": true, "update": false, "learn": false }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.json().get("committedText").is_some());
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/commit",
+        &[],
         &json!({ "text": "你好", "new": true, "update": false }).to_string(),
     )
     .await;
@@ -375,7 +386,15 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
 
     let resp = send_raw_request(port, "POST", "/api/candidates", &[], r#"{"keys":"nihao"}"#).await;
     assert_eq!(resp.status, 200);
-    assert!(resp.json().is_array());
+    let cand_body = resp.json();
+    let cand_arr = cand_body["candidates"]
+        .as_array()
+        .expect("POST /api/candidates must return { candidates: [...] }");
+    assert!(!cand_arr.is_empty());
+    assert!(cand_arr[0].get("remainkeys").is_some());
+    assert!(cand_arr[0].get("consumedkeys").is_some());
+    assert!(cand_arr[0].get("remainKeys").is_none());
+    assert!(cand_arr[0].get("consumedKeys").is_none());
 
     let resp = send_raw_request(port, "POST", "/api/learntext", &[], r#"{"text":"世界"}"#).await;
     assert_eq!(resp.status, 200);
@@ -383,7 +402,12 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
     // 8. GET /api/userdata, /api/context, /api/inputlog
     let resp = send_raw_request(port, "GET", "/api/userdata", &[], "").await;
     assert_eq!(resp.status, 200);
-    assert!(resp.json().get("words").is_some());
+    let userdata = resp.json();
+    let learned_words = userdata["words"].as_array().expect("userdata words array");
+    assert!(
+        !learned_words.iter().any(|w| w["word"] == "临时上文词"),
+        "learn=false commit must not pollute UserLexicon"
+    );
 
     let resp = send_raw_request(port, "GET", "/api/context", &[], "").await;
     assert_eq!(resp.status, 200);
@@ -440,7 +464,32 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
     )
     .await;
     assert_eq!(resp.status, 200);
-    assert!(resp.json().is_array());
+    let ime_cand_body = resp.json();
+    let ime_cand_arr = ime_cand_body["candidates"]
+        .as_array()
+        .expect("POST /api/ime/candidates must return { candidates: [...] }");
+    assert!(!ime_cand_arr.is_empty());
+    assert!(ime_cand_arr[0].get("remainkeys").is_some());
+    assert!(ime_cand_arr[0].get("consumedkeys").is_some());
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/ime/commit",
+        &[auth],
+        r#"{"sessionId":"s2","text":"不入词库","learn":false}"#,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let resp_ud = send_raw_request(port, "GET", "/api/userdata", &[], "").await;
+    assert!(
+        !resp_ud.json()["words"]
+            .as_array()
+            .expect("words array")
+            .iter()
+            .any(|w| w["word"] == "不入词库"),
+        "/api/ime/commit learn=false must not pollute UserLexicon"
+    );
 
     let resp = send_raw_request(
         port,

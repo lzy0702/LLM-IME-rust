@@ -516,7 +516,7 @@ fn real_model_replay_gate() {
             })
             .to_string();
             let resp = gate_proc::http_json(backend.port, "POST", "/api/ime/candidates", &cand_body);
-            let top5: Vec<String> = resp
+            let top5: Vec<String> = resp["candidates"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
@@ -672,7 +672,7 @@ fn real_model_chat_template_and_context_25pct_retention() {
         .to_string();
         let cand_resp =
             gate_proc::http_json(backend.port, "POST", "/api/ime/candidates", &cand_body);
-        let cand_count = cand_resp.as_array().map(|a| a.len()).unwrap_or(0);
+        let cand_count = cand_resp["candidates"].as_array().map(|a| a.len()).unwrap_or(0);
         assert!(cand_count > 0, "candidates empty after chat-template decode and trim");
         assert!(
             ctx_after < 1024 && ctx_after >= ctx_before,

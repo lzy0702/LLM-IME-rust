@@ -124,6 +124,7 @@ pub async fn post_ime_commit<E: InferenceEngine + 'static>(
     }
     let is_new = field_bool(&obj, "new", true);
     let update = field_bool(&obj, "update", false);
+    let learn = field_bool(&obj, "learn", true);
     let st = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
         st.backend.commit(CommitReq {
@@ -131,7 +132,7 @@ pub async fn post_ime_commit<E: InferenceEngine + 'static>(
             text,
             is_new,
             update,
-            learn: true,
+            learn,
         })
     })
     .await;

@@ -16,6 +16,14 @@ use crate::pipe::security::ClientTrust;
 
 const RESPONSE_CHANNEL_CAPACITY: usize = 64;
 
+fn normalize_session_id(raw: &str) -> &str {
+    if raw.is_empty() {
+        "default"
+    } else {
+        raw
+    }
+}
+
 /// Shared per-session generation cancellation watermark map for in-band `CancelGeneration`.
 #[derive(Default)]
 pub struct SessionCancelMap {
@@ -28,9 +36,10 @@ impl SessionCancelMap {
     }
 
     pub fn watermark_for(&self, session_id: &str) -> Arc<AtomicU64> {
+        let key = normalize_session_id(session_id);
         let mut map = self.watermarks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
-            map.entry(session_id.to_owned())
+            map.entry(key.to_owned())
                 .or_insert_with(|| Arc::new(AtomicU64::new(0))),
         )
     }
@@ -193,9 +202,10 @@ pub async fn serve_lim2_connection_with_trust_fn<E, R, W, F>(
                     }
                     continue;
                 }
+                let normalized_sid = normalize_session_id(&session_id).to_owned();
                 if warmup {
                     let core_c = Arc::clone(&core);
-                    let sid = session_id.clone();
+                    let sid = normalized_sid.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         core_c.activate_session(&sid);
                     })
@@ -205,7 +215,7 @@ pub async fn serve_lim2_connection_with_trust_fn<E, R, W, F>(
                 let epoch = settings_hub.current_epoch();
                 let resp = ServerResp::Welcome {
                     proto_ver: LIM2_PROTO_VERSION,
-                    session_id,
+                    session_id: normalized_sid,
                     settings,
                 };
                 if !send_response(&resp_tx, req_id, epoch, Ok(resp)).await {

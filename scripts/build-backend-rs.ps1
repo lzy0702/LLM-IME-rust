@@ -222,6 +222,7 @@ if ($usesCuda -and ($BundleCudaRuntime -or $RequireCudaRuntime)) {
     $cudaBinDirs += (Join-Path $CudaRoot "bin/x64")
   }
   $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll")
+  $CudaStageDir = Join-Path $StageDir "cuda"
   $bundledCount = 0
   $missingPatterns = @()
   foreach ($pat in $cudaPatterns) {
@@ -236,8 +237,9 @@ if ($usesCuda -and ($BundleCudaRuntime -or $RequireCudaRuntime)) {
       }
     }
     if ($matched) {
-      Copy-Item -LiteralPath $matched.FullName -Destination (Join-Path $StageDir $matched.Name) -Force
-      Write-Host ("Staged CUDA runtime: {0}" -f $matched.Name)
+      New-Item -ItemType Directory -Path $CudaStageDir -Force | Out-Null
+      Copy-Item -LiteralPath $matched.FullName -Destination (Join-Path $CudaStageDir $matched.Name) -Force
+      Write-Host ("Staged CUDA runtime: cuda/{0}" -f $matched.Name)
       $bundledCount++
     } else {
       $missingPatterns += $pat
@@ -271,6 +273,14 @@ if ($Variant -eq "vulkan-cuda" -and $BuildSuffix -eq "") {
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
   Get-ChildItem -LiteralPath $StageDir -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $MirrorDir $_.Name) -Force
+  }
+  $StageCudaDir = Join-Path $StageDir "cuda"
+  if (Test-Path -LiteralPath $StageCudaDir -PathType Container) {
+    $MirrorCudaDir = Join-Path $MirrorDir "cuda"
+    New-Item -ItemType Directory -Path $MirrorCudaDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $StageCudaDir -File | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $MirrorCudaDir $_.Name) -Force
+    }
   }
   Assert-NoForbiddenArtifacts -Dir $MirrorDir
   Write-Host ("Mirrored default backend to: {0}" -f $MirrorDir)

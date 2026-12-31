@@ -238,6 +238,7 @@ if ($SkipBuild) {
 }
 if (-not $SkipTests) {
   Log "=== Rust workspace unit tests (release, pure LIM2) ==="
+  $oldGatePath = $env:PATH
   Push-Location $repoRoot
   try {
     & cargo test --release --workspace --exclude llm-ime-llama --exclude llm-ime-backend
@@ -248,19 +249,23 @@ if (-not $SkipTests) {
     Check "cargo test --release -p llm-ime-win" $LASTEXITCODE
 
     Log "=== cancellation_lim2 (6 scenarios) ==="
+    $env:PATH = "$backendBuild;$oldGatePath"
     $env:LLM_IME_LLAMA_BUILD_DIR = Join-Path $ToolsRoot "llama-cpp-vulkan-cuda-build"
-    $env:LLM_IME_TEST_MODEL = $Cpm5Gguf
-    $env:LLM_IME_TEST_ASSETS = $testAssets
-    & cargo test --release -p llm-ime-backend --test cancellation_lim2
+    $env:LLM_IME_GATE_MODEL = $Cpm5Gguf
+    $env:LLM_IME_GATE_ASSETS = $testAssets
+    $env:LLM_IME_GATE_BACKEND_EXE = $backendExePath
+    & cargo test --release -p llm-ime-backend --test cancellation_lim2 -- --include-ignored --test-threads=1
     Check "cancellation_lim2" $LASTEXITCODE
 
     Log "=== real_model_gates (user_words T1-T10, replay_gate, chat_template, context 25%) ==="
-    & cargo test --release -p llm-ime-backend --test real_model_gates
+    & cargo test --release -p llm-ime-backend --test real_model_gates -- --ignored --test-threads=1
     Check "real_model_gates" $LASTEXITCODE
   } finally {
+    $env:PATH = $oldGatePath
     Remove-Item Env:LLM_IME_LLAMA_BUILD_DIR -ErrorAction SilentlyContinue
-    Remove-Item Env:LLM_IME_TEST_MODEL -ErrorAction SilentlyContinue
-    Remove-Item Env:LLM_IME_TEST_ASSETS -ErrorAction SilentlyContinue
+    Remove-Item Env:LLM_IME_GATE_MODEL -ErrorAction SilentlyContinue
+    Remove-Item Env:LLM_IME_GATE_ASSETS -ErrorAction SilentlyContinue
+    Remove-Item Env:LLM_IME_GATE_BACKEND_EXE -ErrorAction SilentlyContinue
     Pop-Location
   }
 
@@ -311,7 +316,7 @@ $vcCrtDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp1
 function Resolve-VcRedistDirs {
   $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
   if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe missing: cannot locate the VC++ redist" }
-  $vs = & $vswhere -version "[18.0,19.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath -sort | Select-Object -First 1
+  $vs = & $vswhere -version "[17.0,19.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath -sort | Select-Object -First 1
   if (-not $vs) { throw "Visual Studio C++ tools not found (cannot locate the VC++ redist)" }
   $redistRoot = Join-Path $vs "VC/Redist/MSVC"
   $versions = @(Get-ChildItem -LiteralPath $redistRoot -Directory -ErrorAction SilentlyContinue |
