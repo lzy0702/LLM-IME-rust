@@ -1,0 +1,16 @@
+[package]
+name = "llm-ime-mac"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+llm-ime-fe-core = { path = "../llm-ime-fe-core" }
+llm-ime-proto = { path = "../llm-ime-proto" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
