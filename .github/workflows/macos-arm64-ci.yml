@@ -1,0 +1,177 @@
+name: macOS Apple Silicon (arm64) CI
+
+on:
+  push:
+    branches:
+      - feat/macos-arm64
+      - main
+      - master
+      - "feat/**"
+    paths:
+      - "apps/ime-mac/**"
+      - "apps/backend-rs/**"
+      - "apps/web/**"
+      - "apps/server/assets/**"
+      - "crates/**"
+      - "scripts/mac/**"
+      - "scripts/download-model.mjs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/macos-arm64-ci.yml"
+  pull_request:
+    paths:
+      - "apps/ime-mac/**"
+      - "apps/backend-rs/**"
+      - "apps/web/**"
+      - "apps/server/assets/**"
+      - "crates/**"
+      - "scripts/mac/**"
+      - "scripts/download-model.mjs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/macos-arm64-ci.yml"
+  workflow_dispatch:
+    inputs:
+      bundle_default_model:
+        description: "Bundle default Qwen3-0.6B-IQ4_XS.gguf into LlmIme.app & DMG"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  macos-arm64-build-test:
+    name: Build, gate, test, and package (macos-15 arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert Apple Silicon (arm64) runner
+        run: test "$(uname -m)" = "arm64"
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache llama.cpp Metal build
+        uses: actions/cache@v4
+        with:
+          path: .tools/llama-cpp-metal-build
+          key: llama-metal-arm64-macos15-1579b025-${{ hashFiles('scripts/mac/build-llama-mac.sh') }}
+
+      - name: Build llama.cpp (Metal, arm64)
+        run: bash scripts/mac/build-llama-mac.sh
+
+      - name: Build web UI
+        run: pnpm run web:build
+
+      - name: Download default model (optional)
+        if: ${{ inputs.bundle_default_model }}
+        run: node scripts/download-model.mjs "$RUNNER_TEMP/Qwen3-0.6B-IQ4_XS.gguf"
+
+      - name: Build and package LlmIme.app (ZIP + DMG)
+        env:
+          BUNDLE_DEFAULT_MODEL: ${{ inputs.bundle_default_model }}
+        run: |
+          ARGS=(--dmg)
+          if [ "${BUNDLE_DEFAULT_MODEL}" = "true" ]; then
+            ARGS+=(--model "$RUNNER_TEMP/Qwen3-0.6B-IQ4_XS.gguf")
+          fi
+          bash scripts/mac/build-mac-app.sh "${ARGS[@]}"
+
+      - name: Hard gates (plist, otool, codesign, diag markers, dict, web, isolation)
+        run: |
+          APP="dist/LlmIme-arm64/LlmIme.app"
+
+          plutil -lint "$APP/Contents/Info.plist"
+
+          check_otool() {
+            local bin="$1"
+            local bad
+            bad="$(otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -vE '^(@loader_path/|/System/Library/|/usr/lib/)' || true)"
+            if [ -n "$bad" ]; then
+              echo "Disallowed dylib dependency in $bin:" >&2
+              echo "$bad" >&2
+              exit 1
+            fi
+          }
+          check_otool "$APP/Contents/MacOS/LlmIme"
+          check_otool "$APP/Contents/Helpers/llm_ime_backend"
+          shopt -s nullglob
+          for f in "$APP/Contents/Helpers/"*.dylib; do
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+              check_otool "$f"
+            fi
+          done
+          shopt -u nullglob
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | grep -q "Sealed Resources"
+
+          python3 - <<'PY'
+          import pathlib, sys
+
+          markers = [
+              "LLM_IME_LATENCY_DUMP",
+              "LLM IME latency",
+              "latency chain",
+              "latency dump",
+              "LLM_IME_CANCEL_TRACE",
+              "LLM_IME_CANCEL_EPOCH",
+              "cancel: type=",
+              "DumpNow",
+              "LLM_IME_TEST_MODEL",
+              "latency_trace",
+          ]
+          targets = [
+              "dist/LlmIme-arm64/LlmIme.app/Contents/MacOS/LlmIme",
+              "dist/LlmIme-arm64/LlmIme.app/Contents/Helpers/llm_ime_backend",
+              "target/aarch64-apple-darwin/release/libllm_ime_mac.a",
+          ]
+          for rel in targets:
+              data = pathlib.Path(rel).read_bytes()
+              latin1 = data.decode("latin1")
+              utf16le = data.decode("utf-16le", errors="ignore")
+              hits = [m for m in markers if (m in latin1) or (m in utf16le)]
+              if hits:
+                  sys.stderr.write(f"Forbidden diag marker hit in {rel}: {', '.join(hits)}\n")
+                  sys.exit(1)
+          print("0 forbidden diag markers across release artifacts")
+          PY
+
+          test "$(wc -l < "$APP/Contents/Resources/assets/dict/ms_dict.tsv")" -gt 200000
+          test -f "$APP/Contents/Resources/web/index.html"
+          git diff --exit-code -- apps/ime apps/backend-cpp apps/web apps/server/assets
+
+      - name: Clippy & tests (macOS arm64)
+        run: |
+          cargo clippy -p llm-ime-mac -p llm-ime-llama -p llm-ime-backend --all-targets -- -D warnings
+          cargo test --workspace --exclude llm-ime-llama --exclude llm-ime-backend
+          cargo test -p llm-ime-llama --no-default-features
+          DYLD_LIBRARY_PATH="$PWD/.tools/llama-cpp-metal-build/bin" LLM_IME_LLAMA_BUILD_DIR="$PWD/.tools/llama-cpp-metal-build" cargo test -p llm-ime-llama
+          cargo test -p llm-ime-backend --no-default-features
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LlmIme-macos-arm64
+          path: |
+            dist/LlmIme-arm64.zip
+            dist/LlmIme-arm64.dmg
+            dist/SHA256SUMS.txt
