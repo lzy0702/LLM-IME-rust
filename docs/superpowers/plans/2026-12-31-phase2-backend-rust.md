@@ -597,3 +597,43 @@
   git add -A Cargo.toml Cargo.lock crates apps/backend-rs scripts package.json apps/packaging .github/workflows/rust-ci.yml
   git commit -m "feat(cutover): switch release matrix and packaging to pure LIM2 Rust stack and remove legacy C++ wire adapters"
   ```
+
+---
+
+### Task 15 (Stage 2.6): 端到端键击延迟与单键能耗评测套件（`scripts/bench/`）
+
+**Files:**
+- Create: `scripts/bench/corpus-keystrokes.json`, `scripts/bench/keystroke-pipe-bench.mjs`, `scripts/bench/E2eKeystrokeProbe.cs`, `scripts/bench/measure-e2e-latency.ps1`, `scripts/bench/measure-keystroke-energy.ps1`, `scripts/bench/analyze-bench.mjs`, `scripts/bench/analyze-bench.test.mjs`, `scripts/bench/RUNBOOK.md`
+
+**Spec:** `docs/superpowers/specs/2026-12-31-e2e-latency-energy-bench.md`
+
+**Interfaces:**
+- Consumes: `scripts/lib/lim2-client.mjs`（Task 12）, `scripts/energy-hwinfo/hwinfo-lib.ps1`, 正式 Release `LlmIme.dll` 与 `llm_ime_backend.exe`（零内部诊断标记）。
+- Produces:
+  - `analyze-bench.mjs` 导出纯计算函数 `nearestRankPercentile(values, q)`、`trapezoidalEnergyJ(samples)`、`median(values)`、`computeIdleDriftRatio(preMedian, postMedian)`、`summarizeEnergyRun(run)`、`renderMarkdownReport(runs)`；
+  - 可在 Linux 直接执行的 `node --test scripts/bench/analyze-bench.test.mjs`；
+  - 可在本地 Windows Antigravity 会话一键运行的 `measure-e2e-latency.ps1`、`measure-keystroke-energy.ps1` 与 `RUNBOOK.md`。
+
+- [ ] **Step 1: 编写 `scripts/bench/analyze-bench.test.mjs` 失败测试**
+  覆盖：① `nearestRankPercentile` 对空数组、单元素与 20 样本 P50/P95/P99；② `trapezoidalEnergyJ` 精确验证恒定功率与斜坡功率的梯形积分（含乱序/非均匀 `50ms` 间隔）；③ `computeIdleDriftRatio` 在 `<= 15%` 与 `> 15%` 时的 `noisy` 判定及 `mJ/physical_key`、`mJ/completed_key`、`J/char` 净能耗计算（不含 `warmup`/`cooldown`）；④ 使用 `node:net` 启动本地 Unix socket / TCP Mock `LIM2` 服务端驱动 `keystroke-pipe-bench.mjs` 跑完 `corpus-keystrokes.json` 增量前缀序列与 `burst-70ms` 带内 `CancelGeneration`，断言精确窗口计数与输出 JSON schema。
+- [ ] **Step 2: 运行测试确认失败**
+  Run: `node --test scripts/bench/analyze-bench.test.mjs`
+  Expected: FAIL（模块尚未创建）。
+- [ ] **Step 3: 实现 `scripts/bench/` 全部 8 个文件**
+  严格约束：所有 `.ps1` 与 `.cs` 必须**纯 ASCII**（Windows PowerShell 无 BOM UTF-8 兼容）；`scripts/bench/` 全目录严禁包含任何 `Test-DiagMarkers` 禁用子串；`measure-keystroke-energy.ps1` 严格实现五段时序（`pre-idle 10s -> warmup 3s -> measure 30s -> cooldown 3s -> post-idle 10s`）、`50ms` 采样、Option A（`cpu`/`igpu`/`dgpu`）非重复计数功率域及无 HWiNFO 时的传感器回退（显式记录 `sensorSource`）。
+- [ ] **Step 4: 在 Linux 验证语法、单测、纯 ASCII 与零禁用标记**
+  Run:
+  ```bash
+  node --check scripts/bench/keystroke-pipe-bench.mjs
+  node --check scripts/bench/analyze-bench.mjs
+  node --check scripts/bench/analyze-bench.test.mjs
+  node --test scripts/bench/analyze-bench.test.mjs
+  ! rg -n "LLM_IME_LATENCY_DUMP|LLM IME latency|latency chain|latency dump|LLM_IME_CANCEL_TRACE|LLM_IME_CANCEL_EPOCH|cancel: type=|DumpNow|LLM_IME_TEST_MODEL|latency_trace" scripts/bench
+  git diff --exit-code -- apps/ime apps/backend-cpp
+  ```
+  Expected: 全部退出码 `0`。
+- [ ] **Step 5: Commit**
+  ```bash
+  git add scripts/bench
+  git commit -m "feat(bench): add 3-layer E2E keystroke latency and per-keystroke energy benchmark suite"
+  ```
