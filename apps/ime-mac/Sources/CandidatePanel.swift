@@ -49,7 +49,7 @@ final class CandidateContentView: NSView {
             }
             let candidate = state.candidates[idx]
             let rect = item.bounds.cgRect
-            let isSelected = idx == state.selected_index
+            let isSelected = (state.page_start + idx) == state.selected_index
             let isHovered = hoveredCandidateIndex == idx
 
             if isSelected {
@@ -85,24 +85,32 @@ final class CandidateContentView: NSView {
             wordStr.draw(at: NSPoint(x: startX + indexSize.width, y: textY), withAttributes: wordAttrs)
         }
 
-        // Draw footer (status + page controls)
-        let footerTop = bounds.height - CGFloat(layout.footer_height)
-        if layout.footer_height > 0 {
-            let sepColor = isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.08)
-            sepColor.setFill()
-            NSRect(x: 8, y: footerTop, width: max(0, bounds.width - 16), height: 0.5).fill()
-        }
-
         let footerAttrs: [NSAttributedString.Key: Any] = [
             .font: footerFont,
             .foregroundColor: secondaryText,
         ]
 
-        if !statusText.isEmpty {
-            let statusNS = statusText as NSString
-            let statusSize = statusNS.size(withAttributes: footerAttrs)
-            let statusY = footerTop + (CGFloat(layout.footer_height) - statusSize.height) * 0.5
-            statusNS.draw(at: NSPoint(x: 10, y: statusY), withAttributes: footerAttrs)
+        if layout.items.isEmpty {
+            if !statusText.isEmpty {
+                let statusNS = statusText as NSString
+                let statusSize = statusNS.size(withAttributes: footerAttrs)
+                let statusX = max(10, (bounds.width - statusSize.width) * 0.5)
+                let statusY = (bounds.height - statusSize.height) * 0.5
+                statusNS.draw(at: NSPoint(x: statusX, y: statusY), withAttributes: footerAttrs)
+            }
+        } else if layout.footer_height > 0 {
+            // Draw footer (status + page controls)
+            let footerTop = bounds.height - CGFloat(layout.footer_height)
+            let sepColor = isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.08)
+            sepColor.setFill()
+            NSRect(x: 8, y: footerTop, width: max(0, bounds.width - 16), height: 0.5).fill()
+
+            if !statusText.isEmpty {
+                let statusNS = statusText as NSString
+                let statusSize = statusNS.size(withAttributes: footerAttrs)
+                let statusY = footerTop + (CGFloat(layout.footer_height) - statusSize.height) * 0.5
+                statusNS.draw(at: NSPoint(x: 10, y: statusY), withAttributes: footerAttrs)
+            }
         }
 
         let prevRect = layout.previous_page_button.cgRect
@@ -253,7 +261,20 @@ final class CandidatePanel {
             : 1
         let currentPage = state.page_size > 0 ? (state.page_start / state.page_size) + 1 : 1
         let pageIndicatorText = state.total_candidates > 0 ? "\(currentPage)/\(totalPages)" : ""
-        let statusText = state.status_text
+        let statusText: String
+        if !state.status_text.isEmpty {
+            statusText = state.status_text
+        } else if state.candidates.isEmpty {
+            if state.offline || !state.connected {
+                statusText = "正在连接后端…"
+            } else if state.loading {
+                statusText = "正在生成候选…"
+            } else {
+                statusText = ""
+            }
+        } else {
+            statusText = ""
+        }
 
         let statusWidth = measureText(statusText, font: footerFont)
         let pageWidth = measureText(pageIndicatorText, font: footerFont)
@@ -275,6 +296,7 @@ final class CandidatePanel {
             return
         }
 
+        panel.appearance = NSApp.effectiveAppearance
         let size = NSSize(width: max(120, CGFloat(layout.width)), height: max(36, CGFloat(layout.height)))
         contentView.configure(
             state: state,

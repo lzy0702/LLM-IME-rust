@@ -332,6 +332,15 @@ mod config_resolve {
         }
     }
 
+    #[cfg(any(unix, test))]
+    pub(super) fn resolve_unix_pipe_override<F>(env_lookup: &F) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        non_empty(env_lookup, "LLM_IME_PIPE")
+            .or_else(|| non_empty(env_lookup, "LLM_IME_UNIX_SOCKET"))
+    }
+
     pub(super) fn resolve_user_words_path<F>(data_dir: &Path, env_lookup: &F) -> PathBuf
     where
         F: Fn(&str) -> Option<String>,
@@ -541,6 +550,8 @@ pub fn run_backend_main() -> ExitCode {
     use crate::http::{build_http_router, AppState, HttpOptions, SettingsHub};
     #[cfg(windows)]
     use config_resolve::resolve_pipe_name;
+    #[cfg(unix)]
+    use config_resolve::resolve_unix_pipe_override;
     use config_resolve::{
         non_empty, resolve_assets_dir, resolve_bundled_model_dir, resolve_data_dir,
         resolve_effective_device, resolve_host_and_port, resolve_startup_model_path,
@@ -566,7 +577,7 @@ pub fn run_backend_main() -> ExitCode {
         llm_ime_proto::resolve_unix_socket_path(
             &data_dir,
             uid,
-            non_empty(&env_lookup, "LLM_IME_PIPE").as_deref(),
+            resolve_unix_pipe_override(&env_lookup).as_deref(),
         )
         .to_string_lossy()
         .into_owned()
@@ -866,7 +877,7 @@ mod tests {
         load_startup_catalog_for_os, resolve_assets_dir, resolve_data_dir,
         resolve_data_dir_for_os, resolve_effective_device, resolve_host_and_port,
         resolve_pipe_name, resolve_startup_model_path, resolve_startup_model_path_for_os,
-        resolve_user_words_path, resolve_web_dist_dir,
+        resolve_unix_pipe_override, resolve_user_words_path, resolve_web_dist_dir,
     };
 
     fn map_lookup<'a>(map: &'a HashMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
@@ -974,6 +985,21 @@ mod tests {
         assert_eq!(
             resolve_pipe_name(&map_lookup(&HashMap::from([("LLM_IME_PIPE", "custom_p")]))),
             r"\\.\pipe\custom_p"
+        );
+        assert_eq!(resolve_unix_pipe_override(&map_lookup(&empty)), None);
+        assert_eq!(
+            resolve_unix_pipe_override(&map_lookup(&HashMap::from([(
+                "LLM_IME_UNIX_SOCKET",
+                "/tmp/from_unix_socket.sock"
+            )]))),
+            Some("/tmp/from_unix_socket.sock".to_owned())
+        );
+        assert_eq!(
+            resolve_unix_pipe_override(&map_lookup(&HashMap::from([
+                ("LLM_IME_PIPE", "/tmp/from_pipe.sock"),
+                ("LLM_IME_UNIX_SOCKET", "/tmp/from_unix_socket.sock"),
+            ]))),
+            Some("/tmp/from_pipe.sock".to_owned())
         );
 
         // Explicit process env overrides settings.device loaded from disk

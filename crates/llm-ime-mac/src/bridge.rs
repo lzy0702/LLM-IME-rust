@@ -371,7 +371,9 @@ impl LlmImeBridge {
             let mut st = lock_unpoison(&self.shared.state);
             st.current_session_id = Some(sid.clone());
             st.shift_tracker.reset(current_modifier_flags);
-            let _ = st.launcher.on_activate_session();
+            if !st.connected {
+                let _ = st.launcher.on_activate_session();
+            }
             should_hello = st.connected || !st.launcher.state().is_missing_model();
         }
         if let Some(uds) = self.uds.as_ref().filter(|_| should_hello) {
@@ -516,12 +518,17 @@ impl LlmImeBridge {
                 KeyAction::Append => {
                     if st.input.special_mode() != SpecialInputMode::None {
                         refresh_local_special_candidates(&mut st.input);
-                    } else if st.connected || !st.launcher.state().is_missing_model() {
-                        query_cmd = Some((
-                            sid,
-                            st.input.generation(),
-                            st.input.raw_keys().to_string(),
-                        ));
+                    } else {
+                        if !st.connected && !st.launcher.state().is_missing_model() {
+                            let _ = st.launcher.ensure_started();
+                        }
+                        if st.connected || !st.launcher.state().is_missing_model() {
+                            query_cmd = Some((
+                                sid,
+                                st.input.generation(),
+                                st.input.raw_keys().to_string(),
+                            ));
+                        }
                     }
                     mask = ACT_HANDLED | ACT_UPDATE_PREEDIT | ACT_UPDATE_CANDIDATES;
                 }
@@ -530,11 +537,16 @@ impl LlmImeBridge {
                         if st.input.special_mode() != SpecialInputMode::None {
                             refresh_local_special_candidates(&mut st.input);
                         } else {
-                            query_cmd = Some((
-                                sid,
-                                st.input.generation(),
-                                st.input.raw_keys().to_string(),
-                            ));
+                            if !st.connected && !st.launcher.state().is_missing_model() {
+                                let _ = st.launcher.ensure_started();
+                            }
+                            if st.connected || !st.launcher.state().is_missing_model() {
+                                query_cmd = Some((
+                                    sid,
+                                    st.input.generation(),
+                                    st.input.raw_keys().to_string(),
+                                ));
+                            }
                         }
                     } else {
                         cancel_cmd = Some((sid, st.input.generation()));
@@ -552,11 +564,16 @@ impl LlmImeBridge {
                         if st.input.special_mode() != SpecialInputMode::None {
                             refresh_local_special_candidates(&mut st.input);
                         } else {
-                            query_cmd = Some((
-                                sid,
-                                st.input.generation(),
-                                st.input.raw_keys().to_string(),
-                            ));
+                            if !st.connected && !st.launcher.state().is_missing_model() {
+                                let _ = st.launcher.ensure_started();
+                            }
+                            if st.connected || !st.launcher.state().is_missing_model() {
+                                query_cmd = Some((
+                                    sid,
+                                    st.input.generation(),
+                                    st.input.raw_keys().to_string(),
+                                ));
+                            }
                         }
                     }
                     mask = ACT_HANDLED | ACT_COMMIT | ACT_UPDATE_PREEDIT | ACT_UPDATE_CANDIDATES;
@@ -660,11 +677,16 @@ impl LlmImeBridge {
                 if st.input.special_mode() != SpecialInputMode::None {
                     refresh_local_special_candidates(&mut st.input);
                 } else {
-                    query_cmd = Some((
-                        sid,
-                        st.input.generation(),
-                        st.input.raw_keys().to_string(),
-                    ));
+                    if !st.connected && !st.launcher.state().is_missing_model() {
+                        let _ = st.launcher.ensure_started();
+                    }
+                    if st.connected || !st.launcher.state().is_missing_model() {
+                        query_cmd = Some((
+                            sid,
+                            st.input.generation(),
+                            st.input.raw_keys().to_string(),
+                        ));
+                    }
                 }
             }
             ACT_HANDLED | ACT_COMMIT | ACT_UPDATE_PREEDIT | ACT_UPDATE_CANDIDATES
@@ -1000,6 +1022,15 @@ impl LlmImeBridge {
         st.input.apply_candidates(generation, raw_keys, candidates);
         st.candidate_seq = st.candidate_seq.wrapping_add(1);
         self.shared.candidate_cv.notify_all();
+    }
+
+    /// Test helper: overrides `connected` state (and marks launcher `Running` when `true`).
+    pub fn set_connected_for_test(&self, connected: bool) {
+        let mut st = lock_unpoison(&self.shared.state);
+        st.connected = connected;
+        if connected {
+            st.launcher.mark_running();
+        }
     }
 }
 

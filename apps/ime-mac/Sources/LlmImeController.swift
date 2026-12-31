@@ -190,7 +190,7 @@ final class LlmImeController: IMKInputController {
     }
 
     private func updateCandidatePanel(state: ImeState, client textClient: IMKTextInput?) {
-        let shouldShow = state.composing || !state.candidates.isEmpty || state.missing_model
+        let shouldShow = state.composing || !state.candidates.isEmpty
         if !shouldShow {
             CandidatePanel.shared.hide()
             return
@@ -214,6 +214,19 @@ final class LlmImeController: IMKInputController {
         let punctStyle = state?.punct_style ?? 0
         let charset = state?.charset ?? 0
         let isVertical = Self.candidateVertical
+
+        let statusTitle: String
+        if let rawStatus = state?.status_text, !rawStatus.isEmpty {
+            statusTitle = "状态：\(rawStatus)"
+        } else if state?.connected == true {
+            statusTitle = "状态：后台引擎已连接"
+        } else {
+            statusTitle = "状态：后台引擎未连接"
+        }
+        let statusItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        menu.addItem(.separator())
 
         func addItem(_ title: String, action: Selector, checked: Bool = false) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")

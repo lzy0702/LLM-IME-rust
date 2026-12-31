@@ -113,6 +113,8 @@ jobs:
           }
           check_otool "$APP/Contents/MacOS/LlmIme"
           check_otool "$APP/Contents/Helpers/llm_ime_backend"
+          test -e "$APP/Contents/Helpers/libllama.dylib"
+          test -e "$APP/Contents/Helpers/libggml-metal.dylib"
           shopt -s nullglob
           for f in "$APP/Contents/Helpers/"*.dylib; do
             if [ -f "$f" ] && [ ! -L "$f" ]; then

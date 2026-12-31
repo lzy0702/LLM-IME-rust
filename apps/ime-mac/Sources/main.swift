@@ -23,7 +23,7 @@ private func isEnableCapable(_ source: TISInputSource) -> Bool {
 }
 
 private func pumpRunLoop(seconds: TimeInterval) {
-    CFRunLoopRunInMode(.defaultMode, seconds, false)
+    _ = CFRunLoopRunInMode(.defaultMode, seconds, false)
 }
 
 private func registerInputMethod() -> Never {

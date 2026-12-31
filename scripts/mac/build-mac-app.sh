@@ -146,6 +146,9 @@ for opt_asset in LlmIme.icns menu_icon.png; do
     cp "$REPO_ROOT/apps/ime-mac/Resources/$opt_asset" "$APP/Contents/Resources/$opt_asset"
   fi
 done
+if [[ ! -f "$APP/Contents/Resources/LlmIme.icns" ]]; then
+  plutil -remove tsInputMethodIconFileKey "$APP/Contents/Info.plist"
+fi
 
 # Copy web dist and server assets (never modify repo's apps/server/assets!)
 cp -R "$REPO_ROOT/apps/web/dist/." "$APP/Contents/Resources/web/"
@@ -170,12 +173,17 @@ cp -a "$BACKEND_BIN" "$APP/Contents/Helpers/llm_ime_backend"
 chmod +x "$APP/Contents/Helpers/llm_ime_backend"
 
 shopt -s nullglob
-for pat in libllama*.dylib libggml*.dylib; do
-  for src in "$LLAMA_BUILD_DIR/bin/$pat"; do
-    cp -a "$src" "$APP/Contents/Helpers/"
-  done
-done
+LLAMA_DYLIBS=("$LLAMA_BUILD_DIR/bin/"libllama*.dylib "$LLAMA_BUILD_DIR/bin/"libggml*.dylib)
 shopt -u nullglob
+if [[ "${#LLAMA_DYLIBS[@]}" -eq 0 ]]; then
+  echo "[build-mac-app] error: no libllama*.dylib or libggml*.dylib found in $LLAMA_BUILD_DIR/bin" >&2
+  exit 1
+fi
+cp -a "${LLAMA_DYLIBS[@]}" "$APP/Contents/Helpers/"
+if [[ ! -e "$APP/Contents/Helpers/libllama.dylib" ]] || [[ ! -e "$APP/Contents/Helpers/libggml-metal.dylib" ]]; then
+  echo "[build-mac-app] error: missing libllama.dylib or libggml-metal.dylib in $APP/Contents/Helpers after staging" >&2
+  exit 1
+fi
 
 # Normalize LC_ID_DYLIB (-id) and @rpath references (-change) on real files only (never symlinks!)
 shopt -s nullglob
@@ -208,13 +216,21 @@ fi
 echo "[build-mac-app] verifying otool -L dependency whitelist ..."
 check_otool_whitelist "$APP/Contents/MacOS/LlmIme"
 check_otool_whitelist "$APP/Contents/Helpers/llm_ime_backend"
+test -e "$APP/Contents/Helpers/libllama.dylib"
+test -e "$APP/Contents/Helpers/libggml-metal.dylib"
+CHECKED_DYLIBS=0
 shopt -s nullglob
 for f in "$APP/Contents/Helpers/"*.dylib; do
   if [ -f "$f" ] && [ ! -L "$f" ]; then
     check_otool_whitelist "$f"
+    CHECKED_DYLIBS=$((CHECKED_DYLIBS + 1))
   fi
 done
 shopt -u nullglob
+if [[ "$CHECKED_DYLIBS" -eq 0 ]]; then
+  echo "[build-mac-app] error: zero real .dylib files checked in $APP/Contents/Helpers" >&2
+  exit 1
+fi
 
 # 8. Strip xattrs & sign explicitly inside-out (no --deep on signing!)
 echo "[build-mac-app] stripping xattrs and signing inside-out ..."

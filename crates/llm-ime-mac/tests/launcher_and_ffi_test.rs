@@ -428,3 +428,164 @@ fn ffi_create_and_destroy_with_background_worker_exits_cleanly() {
     unsafe { llm_ime_activate_session(handle, sid.as_ptr(), 0) };
     unsafe { llm_ime_destroy(handle) };
 }
+
+#[test]
+fn launcher_bundle_fallbacks_pipe_propagation_and_mid_session_respawn() {
+    let root = make_temp_dir("bundle-pipe");
+    let home_dir = root.join("home");
+    let data_dir = home_dir.join("Library/Application Support/llm-ime");
+    let runtime_dir = data_dir.join("runtime");
+    fs::create_dir_all(&runtime_dir).unwrap();
+
+    // 1. Bundle layout: <app>/Contents/MacOS/LlmIme + Contents/Resources/{start-backend.sh, model/bundled.gguf}
+    let app_contents = root.join("LlmIme.app/Contents");
+    let macos_exe = app_contents.join("MacOS/LlmIme");
+    let res_dir = app_contents.join("Resources");
+    let res_script = res_dir.join("start-backend.sh");
+    let res_model_dir = res_dir.join("model");
+    fs::create_dir_all(macos_exe.parent().unwrap()).unwrap();
+    fs::create_dir_all(&res_model_dir).unwrap();
+    fs::write(&macos_exe, b"exe").unwrap();
+    write_valid_gguf(&res_model_dir.join("bundled.gguf"));
+
+    let pipe_capture = root.join("pipe_env.txt");
+    let capture_script = format!(
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$LLM_IME_PIPE\" \"$LLM_IME_DATA_DIR\" >> \"{}\"\n",
+        pipe_capture.display()
+    );
+    fs::write(&res_script, capture_script).unwrap();
+    let mut perms = fs::metadata(&res_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&res_script, perms).unwrap();
+
+    let home_str = home_dir.to_string_lossy().into_owned();
+    let env_home_only = |k: &str| -> Option<String> {
+        if k == "HOME" {
+            Some(home_str.clone())
+        } else {
+            None
+        }
+    };
+
+    // With no LLM_IME_* env vars, probes <current_exe>/../../Resources/{start-backend.sh, model}
+    let mut bundle_cfg = LauncherConfig::from_env_with(env_home_only, Some(&macos_exe));
+    bundle_cfg.ignore_process_env = true;
+    assert_eq!(bundle_cfg.data_dir, data_dir);
+    assert_eq!(bundle_cfg.start_script, res_script);
+    assert_eq!(
+        bundle_cfg.bundled_model_dir.as_deref(),
+        Some(res_model_dir.as_path())
+    );
+
+    // Bundled model prevents false MissingModel even when data_dir/models is empty
+    let mut bundle_launcher = BackendLauncher::new(bundle_cfg.clone());
+    assert_ne!(bundle_launcher.state(), &LauncherState::MissingModel);
+    assert!(bundle_launcher.has_model());
+
+    // Spawning exports LLM_IME_PIPE and LLM_IME_DATA_DIR to start-backend.sh
+    let expected_sock = bundle_cfg.resolve_socket_path();
+    assert_eq!(bundle_launcher.ensure_started(), LauncherState::Starting);
+    assert!(wait_for_file(&pipe_capture, Duration::from_secs(2)));
+    // Wait slightly for both lines to flush
+    thread::sleep(Duration::from_millis(50));
+    let captured_lines: Vec<String> = fs::read_to_string(&pipe_capture)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        captured_lines.first().map(String::as_str),
+        Some(expected_sock.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        captured_lines.get(1).map(String::as_str),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+
+    // 2. Fallback to line 0 of <data_dir>/runtime/backend-launch.txt when outside bundle
+    let non_bundle_exe = root.join("bin/dev-runner");
+    fs::create_dir_all(non_bundle_exe.parent().unwrap()).unwrap();
+    let launch_txt_script = root.join("installed-start-backend.sh");
+    write_start_stub(&launch_txt_script, &root.join("unused.log"));
+    fs::write(
+        runtime_dir.join("backend-launch.txt"),
+        format!(
+            "\u{FEFF}{}\n{}\n# llm-ime-installer\n{}\n{}\n",
+            launch_txt_script.display(),
+            root.display(),
+            data_dir.display(),
+            expected_sock.display()
+        ),
+    )
+    .unwrap();
+
+    let launch_txt_cfg = LauncherConfig::from_env_with(env_home_only, Some(&non_bundle_exe));
+    assert_eq!(launch_txt_cfg.start_script, launch_txt_script);
+    assert!(launch_txt_cfg.bundled_model_dir.is_none());
+
+    // 3. Final fallback to <data_dir>/start-backend.sh when backend-launch.txt is absent
+    fs::remove_file(runtime_dir.join("backend-launch.txt")).unwrap();
+    let data_fallback_cfg = LauncherConfig::from_env_with(env_home_only, Some(&non_bundle_exe));
+    assert_eq!(
+        data_fallback_cfg.start_script,
+        data_dir.join("start-backend.sh")
+    );
+
+    // 4. Socket override precedence: LLM_IME_PIPE > LLM_IME_UNIX_SOCKET
+    assert_eq!(
+        data_fallback_cfg.resolve_socket_path_with(|k| match k {
+            "LLM_IME_UNIX_SOCKET" => Some("/tmp/legacy-unix.sock".to_string()),
+            _ => None,
+        }),
+        PathBuf::from("/tmp/legacy-unix.sock")
+    );
+    assert_eq!(
+        data_fallback_cfg.resolve_socket_path_with(|k| match k {
+            "LLM_IME_PIPE" => Some("/tmp/preferred-pipe.sock".to_string()),
+            "LLM_IME_UNIX_SOCKET" => Some("/tmp/legacy-unix.sock".to_string()),
+            _ => None,
+        }),
+        PathBuf::from("/tmp/preferred-pipe.sock")
+    );
+
+    // 5. Bridge: activate_session skips spawn when connected; Append auto-respawns when disconnected (with cooldown)
+    let respawn_log = root.join("respawn.log");
+    let respawn_script = root.join("respawn-start.sh");
+    write_start_stub(&respawn_script, &respawn_log);
+    let bridge_cfg = LauncherConfig {
+        data_dir: data_dir.clone(),
+        bundled_model_dir: Some(res_model_dir),
+        start_script: respawn_script,
+        cooldown: Duration::from_secs(3),
+        models_poll_interval: Duration::from_secs(2),
+        ignore_process_env: true,
+    };
+    let handle = Box::into_raw(Box::new(LlmImeHandle {
+        bridge: LlmImeBridge::with_config(bridge_cfg, std::ptr::null_mut(), None, false),
+    }));
+
+    unsafe { (*handle).bridge.set_connected_for_test(true) };
+    let sid = CString::new("sess-connected").unwrap();
+    unsafe { llm_ime_activate_session(handle, sid.as_ptr(), 0) };
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !respawn_log.exists(),
+        "activate_session must skip on_activate_session when already connected"
+    );
+
+    // Simulate mid-session backend disconnect -> typing 'n' ('Append') triggers ensure_started()
+    unsafe { (*handle).bridge.set_connected_for_test(false) };
+    send_key(handle, 45, 0, Some("n")); // kVK_ANSI_N = 45
+    assert!(
+        wait_for_file(&respawn_log, Duration::from_secs(2)),
+        "KeyAction::Append must auto-respawn backend when disconnected"
+    );
+    // Immediate second keystroke 'i' within 3s cooldown must NOT spawn a duplicate process
+    send_key(handle, 34, 0, Some("i")); // kVK_ANSI_I = 34
+    thread::sleep(Duration::from_millis(80));
+    let spawn_count = fs::read_to_string(&respawn_log).unwrap().lines().count();
+    assert_eq!(spawn_count, 1, "cooldown must throttle repeated spawns");
+
+    unsafe { llm_ime_destroy(handle) };
+    let _ = fs::remove_dir_all(&root);
+}

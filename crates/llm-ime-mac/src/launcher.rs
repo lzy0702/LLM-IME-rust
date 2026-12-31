@@ -201,23 +201,68 @@ pub struct LauncherConfig {
     pub ignore_process_env: bool,
 }
 
+fn read_start_script_from_launch_txt(data_dir: &Path) -> Option<PathBuf> {
+    let path = data_dir.join("runtime").join("backend-launch.txt");
+    let raw = fs::read_to_string(path).ok()?;
+    let first_line = raw.lines().next()?;
+    let trimmed = first_line
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(first_line)
+        .trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 impl LauncherConfig {
     pub fn from_env() -> Self {
-        let home = std::env::var("HOME").ok();
-        let data_dir = std::env::var("LLM_IME_DATA_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let current_exe = std::env::current_exe().ok();
+        Self::from_env_with(|k| std::env::var(k).ok(), current_exe.as_deref())
+    }
+
+    pub fn from_env_with<F>(env_lookup: F, current_exe: Option<&Path>) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| -> Option<String> {
+            env_lookup(key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        let home = non_empty("HOME");
+        let data_dir = non_empty("LLM_IME_DATA_DIR")
             .map(PathBuf::from)
             .or_else(|| default_macos_data_dir(home.as_deref()))
             .unwrap_or_else(|| PathBuf::from("/tmp/llm-ime"));
-        let bundled_model_dir = std::env::var("LLM_IME_BUNDLED_MODEL_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        let start_script = std::env::var("LLM_IME_START_SCRIPT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+
+        let bundle_resources_dir = current_exe
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|contents| contents.join("Resources"));
+
+        let bundled_model_dir = non_empty("LLM_IME_BUNDLED_MODEL_DIR")
             .map(PathBuf::from)
+            .or_else(|| {
+                bundle_resources_dir
+                    .as_ref()
+                    .map(|res| res.join("model"))
+                    .filter(|dir| dir.is_dir())
+            });
+
+        let start_script = non_empty("LLM_IME_START_SCRIPT")
+            .map(PathBuf::from)
+            .or_else(|| {
+                bundle_resources_dir
+                    .as_ref()
+                    .map(|res| res.join("start-backend.sh"))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                read_start_script_from_launch_txt(&data_dir)
+                    .filter(|p| p.is_file() || !data_dir.join("start-backend.sh").is_file())
+            })
             .unwrap_or_else(|| data_dir.join("start-backend.sh"));
 
         Self {
@@ -231,8 +276,21 @@ impl LauncherConfig {
     }
 
     pub fn resolve_socket_path(&self) -> PathBuf {
+        if self.ignore_process_env {
+            let uid = unsafe { libc::geteuid() };
+            return resolve_unix_socket_path(&self.data_dir, uid, None);
+        }
+        self.resolve_socket_path_with(|k| std::env::var(k).ok())
+    }
+
+    pub fn resolve_socket_path_with<F>(&self, env_lookup: F) -> PathBuf
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let uid = unsafe { libc::geteuid() };
-        let env_override = std::env::var("LLM_IME_UNIX_SOCKET").ok();
+        let env_override = env_lookup("LLM_IME_PIPE")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env_lookup("LLM_IME_UNIX_SOCKET").filter(|s| !s.trim().is_empty()));
         resolve_unix_socket_path(&self.data_dir, uid, env_override.as_deref())
     }
 }
@@ -355,6 +413,13 @@ impl BackendLauncher {
     }
 
     pub fn ensure_started_at(&mut self, now: Instant) -> LauncherState {
+        if self
+            .last_spawn_at
+            .is_some_and(|last| now.saturating_duration_since(last) < self.config.cooldown)
+        {
+            return self.state.clone();
+        }
+
         if self.server_json_path().exists() {
             let bytes = fs::read(self.server_json_path()).ok();
             let (host, port) = server_host_port_from_discovery(bytes.as_deref());
@@ -370,13 +435,6 @@ impl BackendLauncher {
         if !self.has_model() {
             self.state = LauncherState::MissingModel;
             self.last_models_mtime = self.current_models_mtime();
-            return self.state.clone();
-        }
-
-        if self
-            .last_spawn_at
-            .is_some_and(|last| now.saturating_duration_since(last) < self.config.cooldown)
-        {
             return self.state.clone();
         }
 
@@ -404,6 +462,7 @@ impl BackendLauncher {
 
     fn spawn_start_script(&mut self, now: Instant) -> LauncherState {
         if !self.config.start_script.exists() {
+            self.last_spawn_at = Some(now);
             self.state = LauncherState::Failed(format!(
                 "启动脚本不存在：{}",
                 self.config.start_script.display()
@@ -411,9 +470,11 @@ impl BackendLauncher {
             return self.state.clone();
         }
 
+        let socket_path = self.config.resolve_socket_path();
         let mut cmd = Command::new("/bin/sh");
         cmd.arg(&self.config.start_script)
             .env("LLM_IME_DATA_DIR", &self.config.data_dir)
+            .env("LLM_IME_PIPE", &socket_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -426,9 +487,9 @@ impl BackendLauncher {
             });
         }
 
+        self.last_spawn_at = Some(now);
         match cmd.spawn() {
             Ok(_child) => {
-                self.last_spawn_at = Some(now);
                 self.state = LauncherState::Starting;
             }
             Err(e) => {

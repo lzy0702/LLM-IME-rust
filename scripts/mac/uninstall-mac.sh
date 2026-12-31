@@ -35,8 +35,8 @@ fi
 
 echo "[3/4] 正在移除应用包与临时 socket..."
 rm -rf "$DEST_APP"
-rm -f "$DATA_DIR/runtime/lim2.sock" "$DATA_DIR/runtime/lim2.sock.lock"
-rm -f "$TMP_SOCK_DIR/lim2.sock" "$TMP_SOCK_DIR/lim2.sock.lock"
+rm -f "$DATA_DIR/runtime/lim2.sock" "$DATA_DIR/runtime/lim2.lock" "$DATA_DIR/runtime/lim2.sock.lock"
+rm -f "$TMP_SOCK_DIR/lim2.sock" "$TMP_SOCK_DIR/lim2.lock" "$TMP_SOCK_DIR/lim2.sock.lock"
 rmdir "$TMP_SOCK_DIR" 2>/dev/null || true
 
 if [[ "$PURGE" -eq 1 ]]; then
