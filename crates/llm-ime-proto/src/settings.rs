@@ -224,12 +224,12 @@ impl DevicePreference {
     }
 }
 
-/// Canonical device preference; legacy aliases `cuda -> DGpu`, `gpu|vulkan -> IGpu`.
+/// Canonical device preference; legacy aliases `cuda -> DGpu`, `gpu|vulkan|metal -> IGpu`.
 pub fn normalize_device_preference(raw: &str) -> Option<DevicePreference> {
     match raw.to_ascii_lowercase().as_str() {
         "auto" => Some(DevicePreference::Auto),
         "cpu" => Some(DevicePreference::Cpu),
-        "igpu" | "gpu" | "vulkan" => Some(DevicePreference::IGpu),
+        "igpu" | "gpu" | "vulkan" | "metal" => Some(DevicePreference::IGpu),
         "npu" => Some(DevicePreference::Npu),
         "dgpu" | "cuda" => Some(DevicePreference::DGpu),
         _ => None,

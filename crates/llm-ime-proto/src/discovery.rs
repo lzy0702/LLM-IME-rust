@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
@@ -5,6 +7,7 @@ use crate::ProtoError;
 pub const FALLBACK_ADMIN_URL: &str = "http://127.0.0.1:40001/admin";
 pub const MAX_DISCOVERY_BYTES: usize = 16 * 1024;
 pub const MAX_DISCOVERY_URL_LEN: usize = 2048;
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -87,8 +90,42 @@ impl BackendLaunchConfig {
     }
 }
 
+/// Returns the default macOS application support directory for a non-empty `HOME` value.
+pub fn default_macos_data_dir(home: Option<&str>) -> Option<PathBuf> {
+    let trimmed = home?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed).join("Library/Application Support/llm-ime"))
+}
+
+/// Resolves the Unix domain socket path for `lim2.sock`.
+///
+/// Honors a non-empty trimmed `env_override` directly. Otherwise prefers
+/// `<data_dir>/runtime/lim2.sock` when its UTF-8/encoded byte length is at most
+/// `MAX_UNIX_SOCKET_PATH_BYTES` (leaving headroom under macOS's 104-byte `sun_path`),
+/// falling back to `/tmp/llm-ime-<uid>/lim2.sock`.
+pub fn resolve_unix_socket_path(
+    data_dir: &Path,
+    uid: u32,
+    env_override: Option<&str>,
+) -> PathBuf {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let preferred = data_dir.join("runtime/lim2.sock");
+    if preferred.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        preferred
+    } else {
+        PathBuf::from(format!("/tmp/llm-ime-{uid}/lim2.sock"))
+    }
+}
+
 fn normalize_pipe_name(name: &str) -> String {
-    if name.starts_with(r"\\.\pipe\") || name.starts_with(r"\\?\pipe\") {
+    if name.starts_with('/') || name.starts_with(r"\\.\pipe\") || name.starts_with(r"\\?\pipe\") {
         name.to_string()
     } else {
         format!(r"\\.\pipe\{name}")

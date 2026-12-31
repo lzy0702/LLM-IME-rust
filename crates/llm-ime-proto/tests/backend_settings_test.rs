@@ -466,3 +466,117 @@ fn resolve_next_model_follows_vbs_priority() {
     assert_eq!(r.source, NextModelSource::None);
     assert_eq!(r.path, "");
 }
+
+#[test]
+fn resolve_unix_socket_path_falls_back_over_100_utf8_bytes_and_preserves_slash_in_launch_config() {
+    use llm_ime_proto::{
+        BackendLaunchConfig, DevicePreference, MAX_UNIX_SOCKET_PATH_BYTES,
+        default_macos_data_dir, normalize_device_preference, resolve_unix_socket_path,
+    };
+
+    assert_eq!(
+        normalize_device_preference("metal"),
+        Some(DevicePreference::IGpu)
+    );
+    assert_eq!(
+        normalize_device_preference("METAL"),
+        Some(DevicePreference::IGpu)
+    );
+    assert_eq!(
+        default_macos_data_dir(Some("/Users/alice")),
+        Some(PathBuf::from(
+            "/Users/alice/Library/Application Support/llm-ime"
+        ))
+    );
+    assert_eq!(default_macos_data_dir(Some("   ")), None);
+    assert_eq!(default_macos_data_dir(None), None);
+
+    let short_dir = Path::new("/Users/al/Library/Application Support/llm-ime");
+    let preferred = resolve_unix_socket_path(short_dir, 501, None);
+    assert_eq!(preferred, short_dir.join("runtime/lim2.sock"));
+    assert!(preferred.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+
+    let long_user = "u".repeat(70);
+    let long_dir = PathBuf::from(format!(
+        "/Users/{long_user}/Library/Application Support/llm-ime"
+    ));
+    let fallback = resolve_unix_socket_path(&long_dir, 501, None);
+    assert_eq!(fallback, PathBuf::from("/tmp/llm-ime-501/lim2.sock"));
+
+    let overridden = resolve_unix_socket_path(&long_dir, 501, Some(" /custom/test.sock \n"));
+    assert_eq!(overridden, PathBuf::from("/custom/test.sock"));
+
+    let launch_txt = "/Users/a/Library/Input Methods/LlmIme.app/Contents/Resources/start-backend.sh\n\
+                      /Users/a/Library/Input Methods/LlmIme.app/Contents/Helpers\n\
+                      # llm-ime-installer\n\
+                      /Users/a/Library/Application Support/llm-ime\n\
+                      /Users/a/Library/Application Support/llm-ime/runtime/lim2.sock\n";
+    let cfg = BackendLaunchConfig::parse_and_retarget(launch_txt, None).unwrap();
+    assert_eq!(
+        cfg.pipe_path,
+        "/Users/a/Library/Application Support/llm-ime/runtime/lim2.sock"
+    );
+}
+
+#[test]
+fn dual_dir_model_catalog_preserves_json_schema_and_resolves_bundled_default_without_external_override()
+ {
+    use llm_ime_proto::{NextModelSource, resolve_next_model, scan_model_catalog_multi};
+
+    let tmp = TempDir::new("dual-catalog");
+    let user_dir = tmp.path().join("user-models");
+    let bundled_dir = tmp.path().join("Resources/model");
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::create_dir_all(&bundled_dir).unwrap();
+
+    // Bundled default + duplicate overridden in user_dir
+    let bundled_only = bundled_dir.join("Qwen3-0.6B-IQ4_XS.gguf");
+    let bundled_dup = bundled_dir.join("shared.gguf");
+    let user_dup = user_dir.join("SHARED.gguf");
+    fs::write(&bundled_only, b"1234").unwrap();
+    fs::write(&bundled_dup, b"12").unwrap();
+    fs::write(&user_dup, b"12345678").unwrap();
+    let bundled_default_txt = bundled_dir.join("model-default.txt");
+    fs::write(&bundled_default_txt, "Qwen3-0.6B-IQ4_XS.gguf\n").unwrap();
+
+    let catalog = scan_model_catalog_multi(
+        &user_dir,
+        &[&user_dir, &bundled_dir],
+        &[&user_dir.join("model-default.txt"), &bundled_default_txt],
+    );
+    assert!(catalog.error.is_empty());
+    assert_eq!(catalog.dir, user_dir.to_string_lossy());
+    assert_eq!(catalog.entries.len(), 2);
+    assert_eq!(catalog.default_id, "Qwen3-0.6B-IQ4_XS.gguf");
+
+    // User dir wins on case-insensitive collision and carries 8-byte size
+    let shared_entry = catalog
+        .entries
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case("shared.gguf"))
+        .unwrap();
+    assert_eq!(shared_entry.size_bytes, 8);
+    assert_eq!(
+        catalog.resolved_path_for_id(&shared_entry.id),
+        Some(user_dup)
+    );
+
+    // Bundled model resolves cleanly without tripping external-override detection
+    assert_eq!(
+        catalog.resolved_path_for_id("Qwen3-0.6B-IQ4_XS.gguf"),
+        Some(bundled_only.clone())
+    );
+    assert_eq!(
+        catalog.catalog_id_for_path(&bundled_only.to_string_lossy()),
+        Some("Qwen3-0.6B-IQ4_XS.gguf".to_string())
+    );
+    let next = resolve_next_model(&catalog, None, None);
+    assert_eq!(next.source, NextModelSource::ModelDefault);
+    assert_eq!(PathBuf::from(&next.path), bundled_only);
+
+    // JSON output must NOT leak resolvedPath
+    let json_val = serde_json::to_value(&catalog).unwrap();
+    assert!(json_val["entries"][0].get("resolvedPath").is_none());
+    assert!(json_val["entries"][0].get("resolved_path").is_none());
+}
+

@@ -9,7 +9,8 @@ pub mod utf16;
 
 pub use discovery::{
     BackendLaunchConfig, FALLBACK_ADMIN_URL, FALLBACK_SERVER_HOST, FALLBACK_SERVER_PORT,
-    MAX_DISCOVERY_BYTES, MAX_DISCOVERY_URL_LEN, ServerDiscovery, admin_page_url_from_discovery,
+    MAX_DISCOVERY_BYTES, MAX_DISCOVERY_URL_LEN, MAX_UNIX_SOCKET_PATH_BYTES, ServerDiscovery,
+    admin_page_url_from_discovery, default_macos_data_dir, resolve_unix_socket_path,
     server_host_port_from_discovery,
 };
 pub use env_file::{merge_env_file_lines, read_env_file_value, remove_env_file_entry};
@@ -20,7 +21,7 @@ pub use lim2::{
 };
 pub use model_catalog::{
     DEFAULT_FALLBACK_MODEL_ID, ModelCatalog, ModelCatalogEntry, NextModelResolution,
-    NextModelSource, resolve_next_model, scan_model_catalog,
+    NextModelSource, resolve_next_model, scan_model_catalog, scan_model_catalog_multi,
 };
 pub use settings::{
     BackendSettings, BackendSettingsPatch, CharsetMode, DevicePreference, FrontendSettings,
