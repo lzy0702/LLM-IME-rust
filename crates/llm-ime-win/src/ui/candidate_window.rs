@@ -52,8 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, OBJID_CLIENT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WINDOW_LONG_PTR_INDEX, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{w, ComObject, Error, HRESULT, PCWSTR, Result};
 
@@ -960,6 +960,18 @@ fn to_d2d_rect(r: llm_ime_fe_core::RectF) -> D2D_RECT_F {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+#[inline]
+unsafe fn set_window_long_ptr(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize {
+    unsafe { SetWindowLongPtrW(hwnd, index, value) }
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+unsafe fn set_window_long_ptr(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> isize {
+    unsafe { SetWindowLongPtrW(hwnd, index, value as i32) as isize }
+}
+
 unsafe extern "system" fn candidate_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -977,7 +989,7 @@ unsafe extern "system" fn candidate_wnd_proc(
                         unsafe {
                             let inner = &*raw_inner;
                             inner.hwnd_raw.set(hwnd.0 as isize);
-                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_inner as isize);
+                            set_window_long_ptr(hwnd, GWLP_USERDATA, raw_inner as isize);
                         }
                     }
                 }
@@ -998,7 +1010,7 @@ unsafe extern "system" fn candidate_wnd_proc(
             };
             if msg == WM_NCDESTROY {
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    set_window_long_ptr(hwnd, GWLP_USERDATA, 0);
                 }
             }
             result
@@ -1028,7 +1040,7 @@ impl CandidateWindow {
         if let Some(hwnd) = self.inner.hwnd() {
             let owner_val = owner.map(|h| h.0 as isize).unwrap_or(0);
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner_val);
+                set_window_long_ptr(hwnd, GWLP_HWNDPARENT, owner_val);
             }
             return Ok(());
         }

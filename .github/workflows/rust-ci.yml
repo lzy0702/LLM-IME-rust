@@ -1,0 +1,59 @@
+name: Rust IME Frontend CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+  pull_request:
+
+jobs:
+  linux-fast-verify:
+    name: Linux fast verify & 3-arch clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: Legacy C++ wire protocol tests
+        run: cargo test -p llm-ime-proto --features legacy-cpp-wire
+
+      - name: 3-arch Windows MSVC clippy
+        run: |
+          for t in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
+            echo "=== clippy $t (default) ==="
+            cargo clippy -p llm-ime-win -p llm-ime-dll --tests --target "$t" -- -D warnings
+            echo "=== clippy $t (legacy-cpp-backend) ==="
+            cargo clippy -p llm-ime-win -p llm-ime-dll --features llm-ime-win/legacy-cpp-backend --tests --target "$t" -- -D warnings
+          done
+
+  windows-msvc-gate:
+    name: Windows MSVC build & gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build, stage, gate, and test (x64)
+        run: pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture x64
+
+      - name: Build, stage, and gate (x86, SkipTests)
+        run: pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture x86 -SkipTests
+
+      - name: Build, stage, and gate (ARM64, SkipTests)
+        run: pwsh -NoProfile -File scripts/build-ime-rs.ps1 -Architecture ARM64 -SkipTests
