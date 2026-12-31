@@ -1,0 +1,7 @@
+[package]
+name = "llm-ime-fe-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+llm-ime-proto = { path = "../llm-ime-proto" }

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/llm-ime-proto"]
-default-members = ["crates/llm-ime-proto"]
+members = ["crates/llm-ime-proto", "crates/llm-ime-fe-core"]
+default-members = ["crates/llm-ime-proto", "crates/llm-ime-fe-core"]
 
 [workspace.package]
 version = "0.9.2"
