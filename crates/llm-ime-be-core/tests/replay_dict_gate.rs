@@ -95,7 +95,7 @@ fn run_case(
             engine.generate(k, &op, None, None, Some(lexicon), None)
         };
         let segs_fn = |k: &str, no_correct: bool| {
-            let mut local = op.clone();
+            let mut local = op;
             if no_correct {
                 local.auto_correct = false;
             }
