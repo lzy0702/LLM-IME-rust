@@ -3,6 +3,10 @@ name = "llm-ime-backend"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "llm_ime_backend"
+path = "src/main.rs"
+
 [features]
 default = ["llama-ffi"]
 llama-ffi = ["dep:llm-ime-llama"]

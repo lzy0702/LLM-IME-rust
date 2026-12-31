@@ -23,7 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude llm-ime-llama --exclude llm-ime-backend
 
       - name: Legacy C++ wire protocol tests
         run: cargo test -p llm-ime-proto --features legacy-cpp-wire

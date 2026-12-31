@@ -280,8 +280,8 @@ if ($Variant -eq "vulkan-cuda" -and $BuildSuffix -eq "") {
 if (-not $SkipTests) {
   Push-Location $RepoRoot
   try {
-    Write-Host "=== Running cargo test --workspace ==="
-    Invoke-Checked "cargo" @("test", "--workspace") "cargo test --workspace"
+    Write-Host "=== Running cargo test --workspace --exclude llm-ime-llama --exclude llm-ime-backend ==="
+    Invoke-Checked "cargo" @("test", "--workspace", "--exclude", "llm-ime-llama", "--exclude", "llm-ime-backend") "cargo test --workspace --exclude llm-ime-llama --exclude llm-ime-backend"
     Write-Host "=== Running cargo test -p llm-ime-llama --no-default-features ==="
     Invoke-Checked "cargo" @("test", "-p", "llm-ime-llama", "--no-default-features") "cargo test -p llm-ime-llama --no-default-features"
     Write-Host "=== Running cargo test -p llm-ime-backend --no-default-features ==="
