@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use llm_ime_proto::utf8_to_wide_strict;
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_UNEXPECTED, S_FALSE, S_OK};
+use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, S_FALSE, S_OK};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfContext, ITfContextComposition, ITfEditSession,
@@ -556,14 +556,16 @@ fn same_com_object<A: Interface, B: Interface>(a: &A, b: &B) -> bool {
 fn set_caret(context: &ITfContext, cookie: u32, range: &ITfRange) {
     unsafe {
         let _ = range.Collapse(cookie, TF_ANCHOR_END);
-        let selection = TF_SELECTION {
+        let mut selection = TF_SELECTION {
             range: std::mem::ManuallyDrop::new(Some(range.clone())),
             style: TF_SELECTIONSTYLE {
                 ase: TF_AE_NONE,
                 fInterimChar: false.into(),
             },
         };
-        let _ = context.SetSelection(cookie, &[selection]);
+        let _ = context.SetSelection(cookie, std::slice::from_ref(&selection));
+        // `ITfContext::SetSelection` takes `[in]` parameters; caller retains ownership.
+        std::mem::ManuallyDrop::drop(&mut selection.range);
     }
 }
 
@@ -816,11 +818,7 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                 EditOperation::CleanupResidual => S_OK,
             };
 
-            if hr == S_OK {
-                Ok(())
-            } else {
-                hr_to_result(hr)
-            }
+            hr_to_result(hr)
         })
     }
 }
@@ -829,5 +827,4 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
 fn _assert_send_sync() {
     fn check<T: Send + Sync>() {}
     check::<CompositionController>();
-    let _ = E_FAIL;
 }
