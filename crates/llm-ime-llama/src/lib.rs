@@ -9,8 +9,9 @@ mod ffi;
 pub use device::{
     BackendDeviceEntry, GGML_DEV_TYPE_CPU, GGML_DEV_TYPE_GPU, GGML_DEV_TYPE_IGPU,
     GPU_OFFLOAD_LAYERS, LlamaBackendGuard, ResolvedDevice, enumerate_device_statuses,
-    enumerate_statuses_from_registry, last_prepared_preference, prepare_device_env,
-    resolve_and_pin_device, resolve_device_from_registry,
+    enumerate_statuses_from_registry, enumerate_statuses_from_registry_for_os,
+    last_prepared_preference, prepare_device_env, resolve_and_pin_device,
+    resolve_device_from_registry, resolve_device_from_registry_for_os,
 };
 pub use engine::{LlamaEngine, LlamaEngineOptions, eval_next_chunked};
 

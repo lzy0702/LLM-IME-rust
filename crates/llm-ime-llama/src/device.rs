@@ -104,6 +104,10 @@ pub struct ResolvedDevice {
     pub n_gpu_layers: i32,
 }
 
+fn is_metal_gpu(e: &BackendDeviceEntry) -> bool {
+    e.dev_type == GGML_DEV_TYPE_GPU && e.name.starts_with("MTL")
+}
+
 fn is_vulkan_igpu(e: &BackendDeviceEntry) -> bool {
     e.dev_type == GGML_DEV_TYPE_IGPU && e.name.starts_with("Vulkan")
 }
@@ -139,22 +143,94 @@ fn cpu_device_info(name: &str, note: Option<&str>) -> DeviceInfo {
     }
 }
 
-/// Pure device selector runnable on Linux without prebuilt `llama.cpp` libraries.
+const MACOS_DGPU_NOTE: &str = "Apple Silicon 使用统一内存 Metal GPU，请选择自动或核显";
+const MACOS_NPU_NOTE: &str = "暂不支持 NPU/ANE 推理";
+
+/// Pure device selector runnable on any host OS without prebuilt `llama.cpp` libraries.
 ///
-/// Returns `(info, pinned_device_index, n_gpu_layers)`:
+/// When `is_macos` is `true`:
+/// - `Auto` / `IGpu`: `MTL*` GPU (`kind: IGpu`, `backend: Metal`, `n_gpu_layers: 999`) -> `Cpu(0)`
+/// - `DGpu`: `Cpu(0)` with [`MACOS_DGPU_NOTE`]
+/// - `Npu`:  `Cpu(0)` with [`MACOS_NPU_NOTE`]
+/// - `Cpu`:  `Cpu(0)`
+///
+/// When `is_macos` is `false` (Windows/Linux Option A):
 /// - `Auto`: `Vulkan IGPU(2)` -> `CUDA GPU(1)` -> `Vulkan GPU(1)` -> `Cpu(0)`
 /// - `IGpu`: `Vulkan IGPU(2)` -> `Cpu(0)` (`"CPU (iGPU/Vulkan unavailable, fallback)"`)
 /// - `DGpu`: `CUDA GPU(1)` -> `Vulkan GPU(1)` -> `Cpu(0)` (`"CPU (dGPU unavailable, fallback)"`)
 /// - `Npu`:  `Cpu(0)` (`"CPU (NPU unsupported, fallback)"`)
 /// - `Cpu`:  `Cpu(0)` (`"CPU (ggml runtime ISA dispatch)"`)
-pub fn resolve_device_from_registry(
+pub fn resolve_device_from_registry_for_os(
     pref: DevicePreference,
     entries: &[BackendDeviceEntry],
+    is_macos: bool,
 ) -> (DeviceInfo, Option<usize>, i32) {
+    let cpu_idx = entries.iter().find(|e| is_cpu(e)).map(|e| e.index);
+
+    if is_macos {
+        let metal_gpu = entries.iter().find(|e| is_metal_gpu(e));
+        let pick_metal_gpu = |e: &BackendDeviceEntry| {
+            (
+                DeviceInfo {
+                    kind: DeviceKind::IGpu,
+                    backend: DeviceBackend::Metal,
+                    name: format_gpu_name("Apple Silicon GPU (Metal)", e),
+                    openvino_device: None,
+                    note: None,
+                    available: true,
+                },
+                Some(e.index),
+                GPU_OFFLOAD_LAYERS,
+            )
+        };
+
+        return match pref {
+            DevicePreference::Auto => {
+                if let Some(e) = metal_gpu {
+                    pick_metal_gpu(e)
+                } else {
+                    (
+                        cpu_device_info("CPU (ggml runtime ISA dispatch)", None),
+                        cpu_idx,
+                        0,
+                    )
+                }
+            }
+            DevicePreference::IGpu => {
+                if let Some(e) = metal_gpu {
+                    pick_metal_gpu(e)
+                } else {
+                    (
+                        cpu_device_info("CPU (Metal unavailable, fallback)", None),
+                        cpu_idx,
+                        0,
+                    )
+                }
+            }
+            DevicePreference::DGpu => (
+                cpu_device_info(
+                    "CPU (dGPU unsupported on macOS, fallback)",
+                    Some(MACOS_DGPU_NOTE),
+                ),
+                cpu_idx,
+                0,
+            ),
+            DevicePreference::Npu => (
+                cpu_device_info("CPU (NPU unsupported, fallback)", Some(MACOS_NPU_NOTE)),
+                cpu_idx,
+                0,
+            ),
+            DevicePreference::Cpu => (
+                cpu_device_info("CPU (ggml runtime ISA dispatch)", None),
+                cpu_idx,
+                0,
+            ),
+        };
+    }
+
     let vulkan_igpu = entries.iter().find(|e| is_vulkan_igpu(e));
     let cuda_dgpu = entries.iter().find(|e| is_cuda_dgpu(e));
     let vulkan_dgpu = entries.iter().find(|e| is_vulkan_dgpu(e));
-    let cpu_idx = entries.iter().find(|e| is_cpu(e)).map(|e| e.index);
 
     let pick_vulkan_igpu = |e: &BackendDeviceEntry| {
         (
@@ -257,16 +333,69 @@ pub fn resolve_device_from_registry(
     }
 }
 
-/// Pure device-status enumerator returning `[cpu, igpu, npu, dgpu]`.
-pub fn enumerate_statuses_from_registry(
+/// Pure device selector delegating to [`resolve_device_from_registry_for_os`]
+/// with `cfg!(target_os = "macos")`.
+pub fn resolve_device_from_registry(
+    pref: DevicePreference,
+    entries: &[BackendDeviceEntry],
+) -> (DeviceInfo, Option<usize>, i32) {
+    resolve_device_from_registry_for_os(pref, entries, cfg!(target_os = "macos"))
+}
+
+/// Pure device-status enumerator returning `[cpu, igpu, npu, dgpu]` for the
+/// specified OS policy.
+pub fn enumerate_statuses_from_registry_for_os(
     entries: &[BackendDeviceEntry],
     _active: &DeviceInfo,
+    is_macos: bool,
 ) -> [DeviceInfo; 4] {
+    let cpu = cpu_device_info("CPU (ggml runtime ISA dispatch)", None);
+
+    if is_macos {
+        let metal_gpu = entries.iter().find(|e| is_metal_gpu(e));
+        let igpu = match metal_gpu {
+            Some(e) => DeviceInfo {
+                kind: DeviceKind::IGpu,
+                backend: DeviceBackend::Metal,
+                name: format_gpu_name("Apple Silicon GPU (Metal)", e),
+                openvino_device: None,
+                note: None,
+                available: true,
+            },
+            None => DeviceInfo {
+                kind: DeviceKind::IGpu,
+                backend: DeviceBackend::Metal,
+                name: "Apple Silicon GPU (Metal unavailable)".to_string(),
+                openvino_device: None,
+                note: None,
+                available: false,
+            },
+        };
+
+        let npu = DeviceInfo {
+            kind: DeviceKind::Npu,
+            backend: DeviceBackend::Cpu,
+            name: "NPU (unsupported)".to_string(),
+            openvino_device: None,
+            note: Some(MACOS_NPU_NOTE.to_string()),
+            available: false,
+        };
+
+        let dgpu = DeviceInfo {
+            kind: DeviceKind::DGpu,
+            backend: DeviceBackend::Cpu,
+            name: "dGPU (unified memory)".to_string(),
+            openvino_device: None,
+            note: Some(MACOS_DGPU_NOTE.to_string()),
+            available: false,
+        };
+
+        return [cpu, igpu, npu, dgpu];
+    }
+
     let vulkan_igpu = entries.iter().find(|e| is_vulkan_igpu(e));
     let cuda_dgpu = entries.iter().find(|e| is_cuda_dgpu(e));
     let vulkan_dgpu = entries.iter().find(|e| is_vulkan_dgpu(e));
-
-    let cpu = cpu_device_info("CPU (ggml runtime ISA dispatch)", None);
 
     let igpu = match vulkan_igpu {
         Some(e) => DeviceInfo {
@@ -324,6 +453,15 @@ pub fn enumerate_statuses_from_registry(
     };
 
     [cpu, igpu, npu, dgpu]
+}
+
+/// Pure device-status enumerator returning `[cpu, igpu, npu, dgpu]`, delegating
+/// to [`enumerate_statuses_from_registry_for_os`] with `cfg!(target_os = "macos")`.
+pub fn enumerate_statuses_from_registry(
+    entries: &[BackendDeviceEntry],
+    active: &DeviceInfo,
+) -> [DeviceInfo; 4] {
+    enumerate_statuses_from_registry_for_os(entries, active, cfg!(target_os = "macos"))
 }
 
 #[cfg(feature = "link-llama")]

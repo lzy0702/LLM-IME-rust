@@ -29,7 +29,7 @@ impl DeviceKind {
     }
 }
 
-/// Option A backend selector (Ruling P2-PF-1): CPU, Vulkan, or CUDA.
+/// Option A backend selector: CPU, Vulkan, CUDA, or Metal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceBackend {
@@ -37,6 +37,7 @@ pub enum DeviceBackend {
     Cpu,
     Vulkan,
     Cuda,
+    Metal,
 }
 
 impl DeviceBackend {
@@ -45,6 +46,7 @@ impl DeviceBackend {
             DeviceBackend::Cpu => "cpu",
             DeviceBackend::Vulkan => "vulkan",
             DeviceBackend::Cuda => "cuda",
+            DeviceBackend::Metal => "metal",
         }
     }
 }
@@ -456,6 +458,11 @@ mod tests {
             serde_json::to_string(&DeviceBackend::Cuda).unwrap(),
             "\"cuda\""
         );
+        assert_eq!(
+            serde_json::to_string(&DeviceBackend::Metal).unwrap(),
+            "\"metal\""
+        );
+        assert_eq!(DeviceBackend::Metal.as_str(), "metal");
         assert_eq!(serde_json::to_string(&DeviceKind::IGpu).unwrap(), "\"igpu\"");
         assert_eq!(serde_json::to_string(&DeviceKind::DGpu).unwrap(), "\"dgpu\"");
 

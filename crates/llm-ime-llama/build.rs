@@ -2,6 +2,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 const CANDIDATE_BUILD_DIRS: &[&str] = &[
+    ".tools/llama-cpp-metal-build",
     ".tools/llama-cpp-vulkan-cuda-build",
     ".tools/llama-cpp-vulkan-build",
     ".tools/llama-cpp-cuda-build",
@@ -13,6 +14,9 @@ const LIB_SUBDIRS: &[&str] = &[
     "ggml/src/Release",
     "bin/Release",
     "Release",
+    "bin",
+    "src",
+    "ggml/src",
     "lib",
     ".",
 ];
