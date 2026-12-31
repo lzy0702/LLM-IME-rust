@@ -32,9 +32,9 @@ jobs:
         run: |
           for t in x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc; do
             echo "=== clippy $t (default) ==="
-            cargo clippy -p llm-ime-win -p llm-ime-dll --tests --target "$t" -- -D warnings
+            cargo clippy -p llm-ime-win -p llm-ime-dll --lib --tests --target "$t" -- -D warnings
             echo "=== clippy $t (legacy-cpp-backend) ==="
-            cargo clippy -p llm-ime-win -p llm-ime-dll --features llm-ime-win/legacy-cpp-backend --tests --target "$t" -- -D warnings
+            cargo clippy -p llm-ime-win -p llm-ime-dll --features llm-ime-win/legacy-cpp-backend --lib --tests --target "$t" -- -D warnings
           done
 
   windows-msvc-gate:

@@ -196,8 +196,9 @@ fn text_service_final_release_joins_workers_before_dll_can_unload() {
         assert_eq!(llm_ime_win::module_ref_count(), before);
     }
 
-    // Exercise final Release() WITHOUT prior Deactivate(): `TextService::drop` stops & joins
-    // the worker thread and destroys the STA message window cleanly before `_module_ref` drops.
+    // Exercise final Release() WITHOUT prior Deactivate() in BOTH drop orders (`drop(tip)` then
+    // `drop(host)`, AND `drop(host)` then `drop(tip)`), plus double-`ActivateEx` composition sink
+    // survival. Verifies zero strong COM self-cycle inside `TextService`/`CompositionController`.
     let before_no_deact = llm_ime_win::module_ref_count();
     {
         let service = isolated_service("unload_no_deact");
@@ -211,6 +212,35 @@ fn text_service_final_release_joins_workers_before_dll_can_unload() {
         assert_eq!(dll_can_unload_now(), S_OK);
     } else {
         assert_eq!(llm_ime_win::module_ref_count(), before_no_deact);
+    }
+
+    let before_host_first = llm_ime_win::module_ref_count();
+    {
+        let service = isolated_service("unload_host_first");
+        let tip: ITfTextInputProcessorEx = service.into();
+        {
+            let host = MockTsfHost::new();
+            unsafe { tip.ActivateEx(&host.thread_mgr, 44, 0) }.expect("ActivateEx 1");
+            // Double-ActivateEx without Deactivate must preserve weak composition sink provider.
+            unsafe { tip.ActivateEx(&host.thread_mgr, 45, 0) }.expect("ActivateEx 2");
+            let key_sink: ITfKeyEventSink = tip.cast().unwrap();
+            let _ = unsafe { key_sink.OnKeyDown(&host.context, WPARAM(b'N' as usize), LPARAM(0)) };
+            assert_eq!(host.document_text(), "n");
+            let comp = host
+                .doc()
+                .borrow()
+                .last_composition
+                .clone()
+                .expect("composition started");
+            unsafe { comp.EndComposition(42) }.expect("external EndComposition");
+        }
+        assert!(llm_ime_win::module_ref_count() > before_host_first);
+        drop(tip);
+    }
+    if before_host_first == 0 {
+        assert_eq!(dll_can_unload_now(), S_OK);
+    } else {
+        assert_eq!(llm_ime_win::module_ref_count(), before_host_first);
     }
 }
 

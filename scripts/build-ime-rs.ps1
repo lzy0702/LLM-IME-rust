@@ -251,12 +251,25 @@ if (-not $SkipTests) {
   if ($LegacyCppBackend) {
     $testArgs += @("--features", "llm-ime-win/legacy-cpp-backend")
   }
-  Write-Host ("=== Running cargo {0} ===" -f ($testArgs -join " "))
+  $testDataDir = Join-Path ([IO.Path]::GetTempPath()) ("llm-ime-rs-data-" + $PID + "-" + [Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $testDataDir -Force | Out-Null
+  $hadPrevDataDir = Test-Path Env:LLM_IME_DATA_DIR
+  $prevDataDir = $env:LLM_IME_DATA_DIR
+  Write-Host ("=== Running cargo {0} (LLM_IME_DATA_DIR={1}) ===" -f ($testArgs -join " "), $testDataDir)
   Push-Location $repoRoot
   try {
+    $env:LLM_IME_DATA_DIR = $testDataDir
     Invoke-Checked "cargo" $testArgs "cargo test"
   } finally {
     Pop-Location
+    if ($hadPrevDataDir) {
+      $env:LLM_IME_DATA_DIR = $prevDataDir
+    } else {
+      Remove-Item Env:LLM_IME_DATA_DIR -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $testDataDir) {
+      Remove-Item -LiteralPath $testDataDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
 
   $pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue)
@@ -286,6 +299,7 @@ if (-not $SkipTests) {
       Invoke-Checked $shellExe @(
         "-NoProfile",
         "-NonInteractive",
+        "-ExecutionPolicy", "Bypass",
         "-File", $suitePath,
         "-DllPath", $stagedDll,
         "-WorkDir", $suiteWorkDir

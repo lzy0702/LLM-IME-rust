@@ -810,17 +810,26 @@ impl TextService {
         }
     }
 
-    pub(crate) fn bind_composition_sink(&self, sink: ITfCompositionSink) {
+    pub(crate) fn bind_composition_sink_provider(&self) {
         let controller = self.composition.get().ok().map(|c| c.borrow().clone());
         if let Some(ctrl) = controller {
-            ctrl.set_sink(Some(sink));
+            let bridge = Arc::clone(&self.callback_bridge);
+            ctrl.set_sink_provider(Some(Rc::new(move || {
+                let ptr = bridge.get().ok()?.get();
+                if ptr.is_null() {
+                    None
+                } else {
+                    let impl_ref = unsafe { &*ptr };
+                    Some(impl_ref.to_interface::<ITfCompositionSink>())
+                }
+            })));
         }
     }
 
     pub(crate) fn unbind_composition_sink(&self) {
         let controller = self.composition.get().ok().map(|c| c.borrow().clone());
         if let Some(ctrl) = controller {
-            ctrl.set_sink(None);
+            ctrl.set_sink_provider(None);
         }
     }
 
@@ -1128,6 +1137,7 @@ impl Drop for TextService {
         if let Ok(bridge) = self.callback_bridge.get() {
             bridge.set(std::ptr::null());
         }
+        self.unbind_composition_sink();
 
         let mut worker_opt = self
             .worker
@@ -1169,10 +1179,6 @@ impl TextService_Impl {
         self
     }
 
-    pub(crate) fn as_composition_sink(&self) -> Result<ITfCompositionSink> {
-        Ok(self.to_interface())
-    }
-
     pub(crate) fn try_activate_ex(
         &self,
         ptim: InRef<'_, ITfThreadMgr>,
@@ -1182,8 +1188,6 @@ impl TextService_Impl {
         let Some(thread_mgr) = ptim.clone() else {
             return Err(Error::from_hresult(E_FAIL));
         };
-        let sink: ITfCompositionSink = self.as_composition_sink()?;
-        self.bind_composition_sink(sink);
         lifecycle::activate_ex(self, &thread_mgr, tid, dwflags)
     }
 }

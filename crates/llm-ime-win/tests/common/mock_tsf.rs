@@ -52,6 +52,7 @@ pub struct MockDocument {
     pub collapses: u32,
     pub ended: u32,
     pub last_composition: Option<ITfComposition>,
+    pub(crate) compositions: Vec<ComObject<MockComposition>>,
     pub document_mgr: Option<ITfDocumentMgr>,
     pub caret: RECT,
     pub caret_clipped: bool,
@@ -102,14 +103,18 @@ pub struct MockTsfHost {
     pub compartment_mgr: ITfCompartmentMgr,
     pub langbar_mgr: ITfLangBarItemMgr,
     pub ui_element_mgr: ITfUIElementMgr,
+    context_obj: ComObject<MockContext>,
+    doc_mgr_obj: ComObject<MockDocumentMgr>,
     tm_obj: ComObject<MockThreadMgr>,
 }
 
 impl MockTsfHost {
     pub fn new() -> Self {
         let document = MockDocument::new();
-        let context: ITfContext = MockContext::new(Arc::clone(&document)).into();
-        let document_mgr: ITfDocumentMgr = MockDocumentMgr::new(Some(context.clone())).into();
+        let context_obj = ComObject::new(MockContext::new(Arc::clone(&document)));
+        let context: ITfContext = context_obj.to_interface();
+        let doc_mgr_obj = ComObject::new(MockDocumentMgr::new(Some(context.clone())));
+        let document_mgr: ITfDocumentMgr = doc_mgr_obj.to_interface();
         document.get().unwrap().borrow_mut().document_mgr = Some(document_mgr.clone());
 
         let tm_obj = ComObject::new(MockThreadMgr::with_focus(Some(document_mgr.clone())));
@@ -136,6 +141,8 @@ impl MockTsfHost {
             compartment_mgr,
             langbar_mgr,
             ui_element_mgr,
+            context_obj,
+            doc_mgr_obj,
             tm_obj,
         }
     }
@@ -150,6 +157,27 @@ impl MockTsfHost {
 
     pub fn preserved_keys(&self) -> Vec<(GUID, TF_PRESERVEDKEY)> {
         self.tm_obj.preserved_keys()
+    }
+}
+
+impl Drop for MockTsfHost {
+    fn drop(&mut self) {
+        self.tm_obj.clear_advised_sinks();
+        self.context_obj.clear_sinks();
+        self.doc_mgr_obj.clear();
+        if let Ok(doc_cell) = self.document.get() {
+            let (comps, _last_comp, _doc_mgr) = {
+                let mut doc = doc_cell.borrow_mut();
+                (
+                    std::mem::take(&mut doc.compositions),
+                    doc.last_composition.take(),
+                    doc.document_mgr.take(),
+                )
+            };
+            for comp in comps {
+                comp.clear_sink();
+            }
+        }
     }
 }
 
@@ -413,7 +441,7 @@ impl ITfProperty_Impl for MockProperty_Impl {
 #[implement(ITfComposition, Agile = false)]
 pub struct MockComposition {
     range: StaCell<ITfRange>,
-    sink: StaCell<Option<ITfCompositionSink>>,
+    sink: StaCell<RefCell<Option<ITfCompositionSink>>>,
     document: SharedDoc,
 }
 
@@ -425,8 +453,14 @@ impl MockComposition {
         }
         Self {
             range: StaCell::new(range),
-            sink: StaCell::new(sink),
+            sink: StaCell::new(RefCell::new(sink)),
             document,
+        }
+    }
+
+    pub fn clear_sink(&self) {
+        if let Ok(cell) = self.sink.get() {
+            *cell.borrow_mut() = None;
         }
     }
 }
@@ -464,7 +498,8 @@ impl ITfComposition_Impl for MockComposition_Impl {
         if suppress {
             return Ok(());
         }
-        if let Some(sink) = self.sink.get()?.as_ref() {
+        let sink = self.sink.get()?.borrow().clone();
+        if let Some(sink) = sink {
             let comp: ITfComposition = self.to_interface();
             unsafe {
                 let _ = sink.OnCompositionTerminated(ecwrite, &comp);
@@ -540,7 +575,7 @@ pub struct MockContext {
     document: SharedDoc,
     property: StaCell<ITfProperty>,
     view: StaCell<ITfContextView>,
-    compartments: StaCell<ITfCompartmentMgr>,
+    compartments: StaCell<ComObject<MockCompartmentMgr>>,
     next_cookie: StaCell<Cell<u32>>,
     sinks: StaCell<RefCell<HashMap<u32, IUnknown>>>,
 }
@@ -549,7 +584,7 @@ impl MockContext {
     pub fn new(document: SharedDoc) -> Self {
         let property: ITfProperty = MockProperty::new(Arc::clone(&document)).into();
         let view: ITfContextView = MockContextView::new(Arc::clone(&document)).into();
-        let compartments: ITfCompartmentMgr = MockCompartmentMgr::new().into();
+        let compartments = ComObject::new(MockCompartmentMgr::new());
         Self {
             document,
             property: StaCell::new(property),
@@ -559,19 +594,31 @@ impl MockContext {
             sinks: StaCell::new(RefCell::new(HashMap::new())),
         }
     }
+
+    pub fn clear_sinks(&self) {
+        if let Ok(sinks) = self.sinks.get() {
+            sinks.borrow_mut().clear();
+        }
+        if let Ok(cm) = self.compartments.get() {
+            cm.clear_sinks();
+        }
+    }
 }
 
 impl ITfCompartmentMgr_Impl for MockContext_Impl {
     fn GetCompartment(&self, rguid: *const GUID) -> Result<ITfCompartment> {
-        unsafe { self.compartments.get()?.GetCompartment(rguid) }
+        let mgr: ITfCompartmentMgr = self.compartments.get()?.to_interface();
+        unsafe { mgr.GetCompartment(rguid) }
     }
 
     fn ClearCompartment(&self, tid: u32, rguid: *const GUID) -> Result<()> {
-        unsafe { self.compartments.get()?.ClearCompartment(tid, rguid) }
+        let mgr: ITfCompartmentMgr = self.compartments.get()?.to_interface();
+        unsafe { mgr.ClearCompartment(tid, rguid) }
     }
 
     fn EnumCompartments(&self) -> Result<IEnumGUID> {
-        unsafe { self.compartments.get()?.EnumCompartments() }
+        let mgr: ITfCompartmentMgr = self.compartments.get()?.to_interface();
+        unsafe { mgr.EnumCompartments() }
     }
 }
 
@@ -747,9 +794,14 @@ impl ITfContextComposition_Impl for MockContext_Impl {
             .map_err(|_| Error::from_hresult(E_POINTER))?
             .clone();
         let sink = psink.ok().ok().cloned();
-        let comp: ITfComposition =
-            MockComposition::new(range, sink, Arc::clone(&self.document)).into();
-        self.document.get()?.borrow_mut().last_composition = Some(comp.clone());
+        let comp_obj =
+            ComObject::new(MockComposition::new(range, sink, Arc::clone(&self.document)));
+        let comp: ITfComposition = comp_obj.to_interface();
+        {
+            let mut doc = self.document.get()?.borrow_mut();
+            doc.last_composition = Some(comp.clone());
+            doc.compositions.push(comp_obj);
+        }
         Ok(comp)
     }
 
@@ -784,6 +836,12 @@ impl MockDocumentMgr {
     pub fn new(context: Option<ITfContext>) -> Self {
         Self {
             context: StaCell::new(RefCell::new(context)),
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(ctx) = self.context.get() {
+            *ctx.borrow_mut() = None;
         }
     }
 }
@@ -840,9 +898,9 @@ impl ITfDocumentMgr_Impl for MockDocumentMgr_Impl {
 pub struct MockThreadMgr {
     focus: StaCell<RefCell<Option<ITfDocumentMgr>>>,
     keystroke_mgr: StaCell<ComObject<MockKeystrokeMgr>>,
-    compartment_mgr: StaCell<ITfCompartmentMgr>,
-    langbar_mgr: StaCell<ITfLangBarItemMgr>,
-    ui_element_mgr: StaCell<ITfUIElementMgr>,
+    compartment_mgr: StaCell<ComObject<MockCompartmentMgr>>,
+    langbar_mgr: StaCell<ComObject<MockLangBarItemMgr>>,
+    ui_element_mgr: StaCell<ComObject<MockUIElementMgr>>,
     next_cookie: StaCell<Cell<u32>>,
     sinks: StaCell<RefCell<HashMap<u32, IUnknown>>>,
     single_sinks: StaCell<RefCell<HashMap<GUID, IUnknown>>>,
@@ -857,9 +915,9 @@ impl MockThreadMgr {
         Self {
             focus: StaCell::new(RefCell::new(focus)),
             keystroke_mgr: StaCell::new(ComObject::new(MockKeystrokeMgr::new())),
-            compartment_mgr: StaCell::new(MockCompartmentMgr::new().into()),
-            langbar_mgr: StaCell::new(MockLangBarItemMgr::new().into()),
-            ui_element_mgr: StaCell::new(MockUIElementMgr::new().into()),
+            compartment_mgr: StaCell::new(ComObject::new(MockCompartmentMgr::new())),
+            langbar_mgr: StaCell::new(ComObject::new(MockLangBarItemMgr::new())),
+            ui_element_mgr: StaCell::new(ComObject::new(MockUIElementMgr::new())),
             next_cookie: StaCell::new(Cell::new(1)),
             sinks: StaCell::new(RefCell::new(HashMap::new())),
             single_sinks: StaCell::new(RefCell::new(HashMap::new())),
@@ -872,6 +930,30 @@ impl MockThreadMgr {
             .ok()
             .and_then(|km| km.preserved_keys.get().ok().map(|p| p.borrow().clone()))
             .unwrap_or_default()
+    }
+
+    pub fn clear_advised_sinks(&self) {
+        if let Ok(sinks) = self.sinks.get() {
+            sinks.borrow_mut().clear();
+        }
+        if let Ok(single) = self.single_sinks.get() {
+            single.borrow_mut().clear();
+        }
+        if let Ok(km) = self.keystroke_mgr.get() {
+            km.clear_sinks();
+        }
+        if let Ok(cm) = self.compartment_mgr.get() {
+            cm.clear_sinks();
+        }
+        if let Ok(lb) = self.langbar_mgr.get() {
+            lb.clear_items();
+        }
+        if let Ok(ui) = self.ui_element_mgr.get() {
+            ui.clear_elements();
+        }
+        if let Ok(focus) = self.focus.get() {
+            *focus.borrow_mut() = None;
+        }
     }
 }
 
@@ -926,7 +1008,7 @@ impl ITfThreadMgr_Impl for MockThreadMgr_Impl {
     }
 
     fn GetGlobalCompartment(&self) -> Result<ITfCompartmentMgr> {
-        Ok(self.compartment_mgr.get()?.clone())
+        Ok(self.compartment_mgr.get()?.to_interface())
     }
 }
 
@@ -1024,33 +1106,40 @@ impl ITfKeystrokeMgr_Impl for MockThreadMgr_Impl {
 
 impl ITfCompartmentMgr_Impl for MockThreadMgr_Impl {
     fn GetCompartment(&self, rguid: *const GUID) -> Result<ITfCompartment> {
-        unsafe { self.compartment_mgr.get()?.GetCompartment(rguid) }
+        let mgr: ITfCompartmentMgr = self.compartment_mgr.get()?.to_interface();
+        unsafe { mgr.GetCompartment(rguid) }
     }
 
     fn ClearCompartment(&self, tid: u32, rguid: *const GUID) -> Result<()> {
-        unsafe { self.compartment_mgr.get()?.ClearCompartment(tid, rguid) }
+        let mgr: ITfCompartmentMgr = self.compartment_mgr.get()?.to_interface();
+        unsafe { mgr.ClearCompartment(tid, rguid) }
     }
 
     fn EnumCompartments(&self) -> Result<IEnumGUID> {
-        unsafe { self.compartment_mgr.get()?.EnumCompartments() }
+        let mgr: ITfCompartmentMgr = self.compartment_mgr.get()?.to_interface();
+        unsafe { mgr.EnumCompartments() }
     }
 }
 
 impl ITfLangBarItemMgr_Impl for MockThreadMgr_Impl {
     fn EnumItems(&self) -> Result<IEnumTfLangBarItems> {
-        unsafe { self.langbar_mgr.get()?.EnumItems() }
+        let mgr: ITfLangBarItemMgr = self.langbar_mgr.get()?.to_interface();
+        unsafe { mgr.EnumItems() }
     }
 
     fn GetItem(&self, rguid: *const GUID) -> Result<ITfLangBarItem> {
-        unsafe { self.langbar_mgr.get()?.GetItem(rguid) }
+        let mgr: ITfLangBarItemMgr = self.langbar_mgr.get()?.to_interface();
+        unsafe { mgr.GetItem(rguid) }
     }
 
     fn AddItem(&self, punk: Ref<'_, ITfLangBarItem>) -> Result<()> {
-        unsafe { self.langbar_mgr.get()?.AddItem(punk.as_ref()) }
+        let mgr: ITfLangBarItemMgr = self.langbar_mgr.get()?.to_interface();
+        unsafe { mgr.AddItem(punk.as_ref()) }
     }
 
     fn RemoveItem(&self, punk: Ref<'_, ITfLangBarItem>) -> Result<()> {
-        unsafe { self.langbar_mgr.get()?.RemoveItem(punk.as_ref()) }
+        let mgr: ITfLangBarItemMgr = self.langbar_mgr.get()?.to_interface();
+        unsafe { mgr.RemoveItem(punk.as_ref()) }
     }
 
     fn AdviseItemSink(
@@ -1084,7 +1173,8 @@ impl ITfLangBarItemMgr_Impl for MockThreadMgr_Impl {
     }
 
     fn GetItemNum(&self) -> Result<u32> {
-        unsafe { self.langbar_mgr.get()?.GetItemNum() }
+        let mgr: ITfLangBarItemMgr = self.langbar_mgr.get()?.to_interface();
+        unsafe { mgr.GetItemNum() }
     }
 
     fn GetItems(
@@ -1123,27 +1213,28 @@ impl ITfUIElementMgr_Impl for MockThreadMgr_Impl {
         pbshow: *mut BOOL,
         pdwuielementid: *mut u32,
     ) -> Result<()> {
-        unsafe {
-            self.ui_element_mgr
-                .get()?
-                .BeginUIElement(pelement.as_ref(), pbshow, pdwuielementid)
-        }
+        let mgr: ITfUIElementMgr = self.ui_element_mgr.get()?.to_interface();
+        unsafe { mgr.BeginUIElement(pelement.as_ref(), pbshow, pdwuielementid) }
     }
 
     fn UpdateUIElement(&self, dwuielementid: u32) -> Result<()> {
-        unsafe { self.ui_element_mgr.get()?.UpdateUIElement(dwuielementid) }
+        let mgr: ITfUIElementMgr = self.ui_element_mgr.get()?.to_interface();
+        unsafe { mgr.UpdateUIElement(dwuielementid) }
     }
 
     fn EndUIElement(&self, dwuielementid: u32) -> Result<()> {
-        unsafe { self.ui_element_mgr.get()?.EndUIElement(dwuielementid) }
+        let mgr: ITfUIElementMgr = self.ui_element_mgr.get()?.to_interface();
+        unsafe { mgr.EndUIElement(dwuielementid) }
     }
 
     fn GetUIElement(&self, dwuielementid: u32) -> Result<ITfUIElement> {
-        unsafe { self.ui_element_mgr.get()?.GetUIElement(dwuielementid) }
+        let mgr: ITfUIElementMgr = self.ui_element_mgr.get()?.to_interface();
+        unsafe { mgr.GetUIElement(dwuielementid) }
     }
 
     fn EnumUIElements(&self) -> Result<IEnumTfUIElements> {
-        unsafe { self.ui_element_mgr.get()?.EnumUIElements() }
+        let mgr: ITfUIElementMgr = self.ui_element_mgr.get()?.to_interface();
+        unsafe { mgr.EnumUIElements() }
     }
 }
 
@@ -1203,6 +1294,15 @@ impl MockKeystrokeMgr {
         Self {
             sink: StaCell::new(RefCell::new(None)),
             preserved_keys: StaCell::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    pub fn clear_sinks(&self) {
+        if let Ok(sink) = self.sink.get() {
+            *sink.borrow_mut() = None;
+        }
+        if let Ok(pk) = self.preserved_keys.get() {
+            pk.borrow_mut().clear();
         }
     }
 }
@@ -1324,6 +1424,12 @@ impl MockCompartment {
             sinks: StaCell::new(RefCell::new(Vec::new())),
         }
     }
+
+    pub fn clear_sinks(&self) {
+        if let Ok(sinks) = self.sinks.get() {
+            sinks.borrow_mut().clear();
+        }
+    }
 }
 
 impl ITfCompartment_Impl for MockCompartment_Impl {
@@ -1374,13 +1480,23 @@ impl ITfSource_Impl for MockCompartment_Impl {
 
 #[implement(ITfCompartmentMgr, Agile = false)]
 pub struct MockCompartmentMgr {
-    compartments: StaCell<RefCell<HashMap<GUID, ITfCompartment>>>,
+    compartments: StaCell<RefCell<HashMap<GUID, ComObject<MockCompartment>>>>,
 }
 
 impl MockCompartmentMgr {
     pub fn new() -> Self {
         Self {
             compartments: StaCell::new(RefCell::new(HashMap::new())),
+        }
+    }
+
+    pub fn clear_sinks(&self) {
+        if let Ok(cell) = self.compartments.get() {
+            let mut map = cell.borrow_mut();
+            for comp in map.values() {
+                comp.clear_sinks();
+            }
+            map.clear();
         }
     }
 }
@@ -1395,14 +1511,16 @@ impl ITfCompartmentMgr_Impl for MockCompartmentMgr_Impl {
         let mut map = cell.borrow_mut();
         let comp = map
             .entry(key)
-            .or_insert_with(|| MockCompartment::new(key).into());
-        Ok(comp.clone())
+            .or_insert_with(|| ComObject::new(MockCompartment::new(key)));
+        Ok(comp.to_interface())
     }
 
     fn ClearCompartment(&self, _tid: u32, rguid: *const GUID) -> Result<()> {
         if !rguid.is_null() {
             let key = unsafe { *rguid };
-            self.compartments.get()?.borrow_mut().remove(&key);
+            if let Some(removed) = self.compartments.get()?.borrow_mut().remove(&key) {
+                removed.clear_sinks();
+            }
         }
         Ok(())
     }
@@ -1421,6 +1539,12 @@ impl MockLangBarItemMgr {
     pub fn new() -> Self {
         Self {
             items: StaCell::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    pub fn clear_items(&self) {
+        if let Ok(items) = self.items.get() {
+            items.borrow_mut().clear();
         }
     }
 }
@@ -1524,6 +1648,12 @@ impl MockUIElementMgr {
         Self {
             next_id: StaCell::new(Cell::new(1)),
             elements: StaCell::new(RefCell::new(HashMap::new())),
+        }
+    }
+
+    pub fn clear_elements(&self) {
+        if let Ok(elems) = self.elements.get() {
+            elems.borrow_mut().clear();
         }
     }
 }

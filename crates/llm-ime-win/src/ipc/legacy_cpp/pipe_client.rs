@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows::Win32::System::Pipes::{PIPE_READMODE_BYTE, SetNamedPipeHandleState, WaitNamedPipeW};
-use windows::Win32::System::Threading::WaitForMultipleObjects;
+use windows::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects};
 use windows::core::HSTRING;
 
 use crate::ipc::overlapped::{OverlappedReadOp, OverlappedWriteOp, OwnedHandle};
@@ -454,6 +454,9 @@ fn wait_for_read_chunk(
                     Err(e) => return Err(map_win32_error(&e)),
                 },
                 x if x == WAIT_OBJECT_0.0 + 1 || x == WAIT_OBJECT_0.0 + 2 => {
+                    if x == WAIT_OBJECT_0.0 + 1 {
+                        let _ = unsafe { ResetEvent(c.wake_event) };
+                    }
                     if (c.is_cancelled)() {
                         let _ = reader.cancel_and_drain();
                         return Err(LegacyPipeError::Cancelled);

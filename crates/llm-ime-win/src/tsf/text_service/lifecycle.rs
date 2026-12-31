@@ -114,6 +114,7 @@ pub(crate) fn activate_ex(
         .callback_bridge
         .get()?
         .set(this as *const TextService_Impl);
+    service.bind_composition_sink_provider();
 
     let ui_element_mgr = thread_mgr.cast::<ITfUIElementMgr>().ok();
     let ui_elem = ComObject::new(CandidateUiElement::new(build_ui_element_callbacks(
@@ -162,7 +163,7 @@ pub(crate) fn activate_ex(
     }
 
     // Create hidden STA message window for async backend events & layout updates.
-    let msg_hwnd = msg_window::create_message_window(service);
+    let msg_hwnd = msg_window::create_message_window(this);
     if let Some(hwnd) = msg_hwnd {
         service
             .msg_hwnd_raw

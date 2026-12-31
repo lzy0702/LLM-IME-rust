@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use llm_ime_proto::utf8_to_wide_strict;
@@ -15,6 +16,10 @@ use windows_core::{implement, Error, Interface, Result, HRESULT};
 
 use crate::com_try;
 use crate::sta_cell::StaCell;
+
+/// Dynamic sink provider invoked on STA when starting a TSF composition, allowing
+/// `TextService` to resolve `ITfCompositionSink` weakly without a resting COM self-cycle.
+pub type CompositionSinkProvider = Rc<dyn Fn() -> Option<ITfCompositionSink>>;
 
 /// Tracks how far a composition write progressed so callers can avoid double-commits
 /// or erroneous state rollbacks when post-write steps fail.
@@ -53,7 +58,7 @@ enum EditOperation {
 
 #[derive(Default)]
 struct CompositionState {
-    sink: Option<ITfCompositionSink>,
+    sink_provider: Option<CompositionSinkProvider>,
     context: Option<ITfContext>,
     composition: Option<ITfComposition>,
     attribute_atom: u32,
@@ -84,8 +89,10 @@ pub struct CompositionController {
 
 impl CompositionController {
     pub fn new(sink: Option<ITfCompositionSink>) -> Self {
+        let sink_provider =
+            sink.map(|s| -> CompositionSinkProvider { Rc::new(move || Some(s.clone())) });
         let state = CompositionState {
-            sink,
+            sink_provider,
             residual_error: S_OK,
             ..CompositionState::default()
         };
@@ -97,8 +104,14 @@ impl CompositionController {
     }
 
     pub fn set_sink(&self, sink: Option<ITfCompositionSink>) {
+        self.set_sink_provider(
+            sink.map(|s| -> CompositionSinkProvider { Rc::new(move || Some(s.clone())) }),
+        );
+    }
+
+    pub fn set_sink_provider(&self, provider: Option<CompositionSinkProvider>) {
         if let Ok(inner) = self.inner.get() {
-            inner.state.borrow_mut().sink = sink;
+            inner.state.borrow_mut().sink_provider = provider;
         }
     }
 
@@ -639,10 +652,10 @@ impl CompositionEditSession {
     }
 
     fn do_start_or_update(&self, context: &ITfContext, cookie: u32) -> HRESULT {
-        let (existing_comp, sink) = match self.controller.inner.get() {
+        let (existing_comp, sink_provider) = match self.controller.inner.get() {
             Ok(inner) => {
                 let state = inner.state.borrow();
-                (state.composition.clone(), state.sink.clone())
+                (state.composition.clone(), state.sink_provider.clone())
             }
             Err(err) => return err.code(),
         };
@@ -664,6 +677,7 @@ impl CompositionEditSession {
                     Ok(c) => c,
                     Err(err) => return err.code(),
                 };
+                let sink = sink_provider.as_ref().and_then(|provider| provider());
                 let created =
                     match unsafe { ctx_comp.StartComposition(cookie, &range, sink.as_ref()) } {
                         Ok(c) => c,

@@ -366,9 +366,10 @@ mod legacy_tests {
         MsgValue, decode_lim1_header, decode_msgpack, encode_lim1_frame, msg_string, msg_unsigned,
     };
     use llm_ime_win::ipc::legacy_cpp::pipe_client::{
-        LegacyPipeClient, LegacyPipeError, is_transient_pipe_error, should_fallback_to_json,
+        LegacyCancelToken, LegacyPipeClient, LegacyPipeError, is_transient_pipe_error,
+        should_fallback_to_json,
     };
-    use llm_ime_win::ipc::overlapped::{OverlappedReadOp, OverlappedWriteOp};
+    use llm_ime_win::ipc::overlapped::{OverlappedReadOp, OverlappedWriteOp, OwnedEvent};
     use llm_ime_win::ipc::worker::{BackendWorker, WorkerEvent};
     use windows::Win32::Foundation::{
         ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
@@ -565,5 +566,59 @@ mod legacy_tests {
         worker.stop();
         let _ = server_thread.join();
         assert!(got_commit && saw_commit.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pre_signaled_wake_event_resets_without_busy_spin() {
+        let pipe_name = unique_pipe_name("lim1_wake_no_spin");
+        let server_pipe = create_overlapped_server_pipe(&pipe_name);
+
+        let server_thread = thread::spawn(move || {
+            assert!(wait_for_client_connection(&server_pipe, 5000));
+            let mut reader =
+                OverlappedReadOp::new(server_pipe.raw(), 65536).expect("server reader");
+            let mut writer =
+                OverlappedWriteOp::new(server_pipe.raw(), 65536).expect("server writer");
+
+            let _req = read_lim1_client_frame(&mut reader).expect("candidates req");
+            thread::sleep(Duration::from_millis(60));
+            let resp = encode_lim1_frame(&MsgValue::Map(vec![
+                ("punctStyle".into(), MsgValue::String("full".into())),
+                ("total".into(), MsgValue::UInt(1)),
+                ("cand".into(), MsgValue::String("你\x1f2\x1e".into())),
+            ]))
+            .unwrap();
+            writer.write_all_blocking(&resp, None, 5000).unwrap();
+            let _ = unsafe { DisconnectNamedPipe(server_pipe.raw()) };
+        });
+
+        let wake_event = OwnedEvent::create_manual_reset().unwrap();
+        let shutdown_event = OwnedEvent::create_manual_reset().unwrap();
+        // Pre-signal manual-reset wake_event while `is_cancelled` remains false.
+        wake_event.set().unwrap();
+
+        let checks = Cell::new(0usize);
+        let is_cancelled = || {
+            checks.set(checks.get() + 1);
+            false
+        };
+        let cancel = LegacyCancelToken {
+            wake_event: wake_event.raw(),
+            shutdown_event: shutdown_event.raw(),
+            is_cancelled: &is_cancelled,
+        };
+
+        let mut client = LegacyPipeClient::new(&pipe_name, 1500);
+        let resp = client
+            .query_candidates_with_cancel("ni", 9, Some(&cancel))
+            .expect("query_candidates_with_cancel");
+        let _ = server_thread.join();
+
+        assert_eq!(resp.candidates.len(), 1);
+        assert!(
+            checks.get() <= 16,
+            "expected bounded wake checks instead of busy-spin, got {}",
+            checks.get()
+        );
     }
 }

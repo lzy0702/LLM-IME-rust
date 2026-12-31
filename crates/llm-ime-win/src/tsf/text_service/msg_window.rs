@@ -2,16 +2,17 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleExW;
+use windows::Win32::UI::TextServices::ITfTextInputProcessorEx;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HWND_MESSAGE, RegisterClassExW, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX,
     WM_NCCREATE, WM_NCDESTROY, WNDCLASSEXW, WS_POPUP,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{IUnknownImpl, PCWSTR, w};
 
 use crate::dll_state::dll_instance;
 use crate::ipc::WM_BACKEND_RESULT;
-use crate::tsf::text_service::{TextService, WM_CANDIDATE_LAYOUT};
+use crate::tsf::text_service::{TextService_Impl, WM_CANDIDATE_LAYOUT};
 use crate::wndproc_try;
 
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -51,9 +52,9 @@ fn resolve_module_hinstance() -> Option<HINSTANCE> {
 }
 
 /// Registers `LlmImeBackendWindow` and creates a per-activation `HWND_MESSAGE`
-/// window bound to `service` via `GWLP_USERDATA` (cleanly unlinked on
-/// `destroy_message_window` / `WM_NCDESTROY` / `TextService::drop`).
-pub(crate) fn create_message_window(service: &TextService) -> Option<HWND> {
+/// window bound to `this` (`*const TextService_Impl`) via `GWLP_USERDATA`
+/// (cleanly unlinked on `destroy_message_window` / `WM_NCDESTROY` / `TextService::drop`).
+pub(crate) fn create_message_window(this: &TextService_Impl) -> Option<HWND> {
     let hinstance = resolve_module_hinstance()?;
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -70,7 +71,7 @@ pub(crate) fn create_message_window(service: &TextService) -> Option<HWND> {
         }
     }
 
-    let service_ptr = (service as *const TextService).cast::<c_void>();
+    let service_ptr = (this as *const TextService_Impl).cast::<c_void>();
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -129,16 +130,19 @@ pub(crate) unsafe extern "system" fn message_wnd_proc(
                     }
                 }
             }
-            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TextService };
+            let ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TextService_Impl };
             if !ptr.is_null() {
                 if msg == WM_BACKEND_RESULT {
-                    let service = unsafe { &*ptr };
-                    service.drain_worker_events();
+                    let _keep_alive: ITfTextInputProcessorEx = unsafe { (&*ptr).to_interface() };
+                    let impl_ref = unsafe { &*ptr };
+                    impl_ref.drain_worker_events();
                     return LRESULT(0);
                 }
                 if msg == WM_CANDIDATE_LAYOUT {
-                    let service = unsafe { &*ptr };
-                    service.on_candidate_layout_message();
+                    let _keep_alive: ITfTextInputProcessorEx = unsafe { (&*ptr).to_interface() };
+                    let impl_ref = unsafe { &*ptr };
+                    impl_ref.on_candidate_layout_message();
                     return LRESULT(0);
                 }
             }

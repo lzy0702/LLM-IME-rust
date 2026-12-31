@@ -456,6 +456,7 @@ fn worker_loop(pipe_path: String, hwnd_raw: Option<isize>, shared: Arc<SharedSta
                 if shared.shutdown.load(Ordering::Acquire) {
                     break;
                 }
+                let _ = shared.queue_event.reset();
                 if generation < shared.latest_candidate_gen.load(Ordering::Acquire) {
                     bump_metric(&|m| m.cancelled += 1);
                     continue;
