@@ -35,7 +35,111 @@ fn wait_for_previous_pid() {
     }
 }
 
-#[cfg(all(not(windows), feature = "llama-ffi"))]
+#[cfg(all(unix, feature = "llama-ffi"))]
+const STALE_RESTART_ENV_KEYS: &[&str] = &[
+    "LLM_IME_MODEL",
+    "LLM_IME_MODEL_PATH",
+    "LLM_IME_DEVICE",
+    "LLM_IME_BACKEND",
+    "LLM_IME_CTX",
+    "LLM_IME_CONTEXT_SIZE",
+    "LLM_IME_SLOTS",
+    "LLM_IME_PRECOMPILE",
+];
+
+#[cfg(all(unix, feature = "llama-ffi"))]
+fn wait_for_previous_pid() {
+    let raw = match std::env::var("LLM_IME_WAIT_PID") {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    // One-shot: prevent leaking the wait request into any child process spawned later.
+    // SAFETY: runs single-threaded at process entry before the Tokio runtime or worker threads exist.
+    unsafe {
+        std::env::remove_var("LLM_IME_WAIT_PID");
+    }
+    let pid: libc::pid_t = match raw.trim().parse() {
+        Ok(p) if p > 1 && (p as u32) != std::process::id() => p,
+        _ => return,
+    };
+    // Poll kill(pid, 0) every 50ms up to 20s (400 iterations).
+    for _ in 0..400 {
+        // SAFETY: signal 0 only checks process existence without delivering a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if matches!(errno, Some(libc::ESRCH) | Some(libc::EPERM)) {
+                break;
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "llama-ffi"))]
+fn spawn_macos_restart(
+    cfg: &crate::http::state::LaunchConfig,
+    data_dir: &std::path::Path,
+    pipe: &str,
+) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg(&cfg.script);
+    for key in STALE_RESTART_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd.env("LLM_IME_WAIT_PID", std::process::id().to_string())
+        .env("LLM_IME_DATA_DIR", data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if !pipe.is_empty() {
+        cmd.env("LLM_IME_PIPE", pipe);
+    }
+    if !cfg.cwd.is_empty() {
+        cmd.current_dir(&cfg.cwd);
+    }
+    // SAFETY: setsid() is async-signal-safe and detaches the relaunched backend into a new session.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().is_ok()
+}
+
+#[cfg(all(unix, feature = "llama-ffi"))]
+async fn wait_unix_termination_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+    tokio::select! {
+        _ = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        _ = async {
+            if let Some(ref mut s) = sigint {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(all(not(windows), not(unix), feature = "llama-ffi"))]
 fn wait_for_previous_pid() {
     if std::env::var_os("LLM_IME_WAIT_PID").is_some() {
         // SAFETY: runs single-threaded at process entry before the Tokio runtime or worker threads exist.
@@ -92,7 +196,8 @@ mod config_resolve {
 
     use llm_ime_proto::{
         BackendSettings, DEFAULT_FALLBACK_MODEL_ID, DevicePreference, ModelCatalog,
-        normalize_device_preference, scan_model_catalog,
+        default_macos_data_dir, normalize_device_preference, scan_model_catalog,
+        scan_model_catalog_multi,
     };
 
     pub(super) fn non_empty<F>(env_lookup: &F, key: &str) -> Option<String>
@@ -102,17 +207,31 @@ mod config_resolve {
         env_lookup(key).filter(|s| !s.trim().is_empty())
     }
 
+    pub(super) fn resolve_data_dir_for_os<F>(env_lookup: &F, is_macos: bool) -> PathBuf
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(explicit) = non_empty(env_lookup, "LLM_IME_DATA_DIR") {
+            return PathBuf::from(explicit);
+        }
+        let mac_dir = if is_macos {
+            default_macos_data_dir(non_empty(env_lookup, "HOME").as_deref())
+        } else {
+            None
+        };
+        if let Some(dir) = mac_dir {
+            return dir;
+        }
+        non_empty(env_lookup, "LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("llm-ime"))
+            .unwrap_or_else(|| PathBuf::from("data"))
+    }
+
     pub(super) fn resolve_data_dir<F>(env_lookup: &F) -> PathBuf
     where
         F: Fn(&str) -> Option<String>,
     {
-        non_empty(env_lookup, "LLM_IME_DATA_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                non_empty(env_lookup, "LOCALAPPDATA")
-                    .map(|local| PathBuf::from(local).join("llm-ime"))
-            })
-            .unwrap_or_else(|| PathBuf::from("data"))
+        resolve_data_dir_for_os(env_lookup, cfg!(target_os = "macos"))
     }
 
     pub(super) fn resolve_assets_dir<F>(
@@ -132,6 +251,13 @@ mod config_resolve {
             return PathBuf::from(assets);
         }
         if let Some(dir) = exe_dir {
+            if let Some(res_assets) = dir
+                .parent()
+                .map(|p| p.join("Resources").join("assets"))
+                .filter(|p| p.is_dir())
+            {
+                return res_assets;
+            }
             let packaged = dir.join("assets");
             if packaged.is_dir() {
                 return packaged;
@@ -151,6 +277,50 @@ mod config_resolve {
         PathBuf::from("assets")
     }
 
+    pub(super) fn resolve_web_dist_dir<F>(
+        env_lookup: &F,
+        exe_dir: Option<&Path>,
+        assets_dir: &Path,
+    ) -> PathBuf
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(explicit) = non_empty(env_lookup, "LLM_IME_WEB_DIST") {
+            return PathBuf::from(explicit);
+        }
+        if let Some(dir) = exe_dir {
+            if let Some(res_web) = dir
+                .parent()
+                .map(|p| p.join("Resources").join("web"))
+                .filter(|p| p.is_dir())
+            {
+                return res_web;
+            }
+            let exe_web = dir.join("web");
+            if exe_web.is_dir() {
+                return exe_web;
+            }
+        }
+        assets_dir.join("web")
+    }
+
+    pub(super) fn resolve_bundled_model_dir(exe_dir: Option<&Path>) -> Option<PathBuf> {
+        let dir = exe_dir?;
+        if let Some(res_model) = dir
+            .parent()
+            .map(|p| p.join("Resources").join("model"))
+            .filter(|p| p.is_dir())
+        {
+            return Some(res_model);
+        }
+        let exe_model = dir.join("model");
+        if exe_model.is_dir() {
+            return Some(exe_model);
+        }
+        None
+    }
+
+    #[cfg(any(windows, test))]
     pub(super) fn resolve_pipe_name<F>(env_lookup: &F) -> String
     where
         F: Fn(&str) -> Option<String>,
@@ -215,9 +385,11 @@ mod config_resolve {
             && !id.contains(':')
     }
 
-    pub(super) fn load_startup_catalog<F>(
+    pub(super) fn load_startup_catalog_for_os<F>(
         env_lookup: &F,
         exe_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+        is_macos: bool,
     ) -> ModelCatalog
     where
         F: Fn(&str) -> Option<String>,
@@ -226,11 +398,28 @@ mod config_resolve {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let dir = env_dir.or_else(|| {
-            exe_dir
-                .map(|d| d.join("model"))
-                .filter(|p| p.is_dir())
-        });
+        if let Some(dir) = env_dir {
+            let default_file = dir.parent().map(|p| p.join("model-default.txt"));
+            return scan_model_catalog(Some(&dir), default_file.as_deref());
+        }
+        if is_macos {
+            let user_dir = data_dir
+                .map(|d| d.join("models"))
+                .unwrap_or_else(|| resolve_data_dir_for_os(env_lookup, true).join("models"));
+            let bundled = resolve_bundled_model_dir(exe_dir).filter(|p| p != &user_dir);
+            let mut scan_dirs: Vec<&Path> = vec![user_dir.as_path()];
+            let mut default_files: Vec<PathBuf> = vec![user_dir.join("model-default.txt")];
+            if let Some(ref b) = bundled {
+                scan_dirs.push(b.as_path());
+                default_files.push(b.join("model-default.txt"));
+                if let Some(parent) = b.parent() {
+                    default_files.push(parent.join("model-default.txt"));
+                }
+            }
+            let default_refs: Vec<&Path> = default_files.iter().map(PathBuf::as_path).collect();
+            return scan_model_catalog_multi(&user_dir, &scan_dirs, &default_refs);
+        }
+        let dir = exe_dir.map(|d| d.join("model")).filter(|p| p.is_dir());
         let default_file = dir
             .as_deref()
             .and_then(Path::parent)
@@ -238,11 +427,13 @@ mod config_resolve {
         scan_model_catalog(dir.as_deref(), default_file.as_deref())
     }
 
-    pub(super) fn resolve_startup_model_path<F>(
+    pub(super) fn resolve_startup_model_path_for_os<F>(
         args: &[String],
         env_lookup: &F,
         settings: &BackendSettings,
         exe_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+        is_macos: bool,
     ) -> Option<PathBuf>
     where
         F: Fn(&str) -> Option<String>,
@@ -257,19 +448,19 @@ mod config_resolve {
         {
             return Some(PathBuf::from(env_model));
         }
-        let catalog = load_startup_catalog(env_lookup, exe_dir);
-        // 4. Validated leaf settings.model against catalog dir
+        let catalog = load_startup_catalog_for_os(env_lookup, exe_dir, data_dir, is_macos);
+        // 4. Validated leaf settings.model against catalog (user dir first, bundled fallback on macOS)
         if !settings.model.is_empty() {
             if !is_safe_model_leaf(&settings.model) {
                 eprintln!(
                     "llm-ime-backend: settings.model '{}' is not a plain model file name; falling back to default",
                     settings.model
                 );
-            } else if !catalog.dir.is_empty() {
-                let selected = Path::new(&catalog.dir).join(&settings.model);
+            } else if let Some(selected) = catalog.resolved_path_for_id(&settings.model) {
                 if selected.is_file() {
                     return Some(selected);
                 }
+            } else if !catalog.dir.is_empty() {
                 eprintln!(
                     "llm-ime-backend: settings.model '{}' not found in '{}'; falling back to default",
                     settings.model, catalog.dir
@@ -277,20 +468,20 @@ mod config_resolve {
             }
         }
         // 5. Catalog default fallback
-        if !catalog.dir.is_empty() && !catalog.default_id.is_empty() {
-            let default_candidate = Path::new(&catalog.dir).join(&catalog.default_id);
-            if default_candidate.is_file() {
-                return Some(default_candidate);
-            }
+        let default_candidate = (!catalog.default_id.is_empty())
+            .then(|| catalog.resolved_path_for_id(&catalog.default_id))
+            .flatten()
+            .filter(|p| p.is_file());
+        if let Some(candidate) = default_candidate {
+            return Some(candidate);
         }
         // Dev checkout fallback matching apps/backend-cpp/src/main.cpp:122-123
-        if let Some(dir) = exe_dir
-            && let Some(deploy) = dir
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-        {
+        let deploy_dir = exe_dir
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent);
+        if let Some(deploy) = deploy_dir {
             let dev_default = deploy
                 .join("models")
                 .join("MNN-Pocket-0.3B-GGUF")
@@ -300,6 +491,26 @@ mod config_resolve {
             }
         }
         None
+    }
+
+    pub(super) fn resolve_startup_model_path<F>(
+        args: &[String],
+        env_lookup: &F,
+        settings: &BackendSettings,
+        exe_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> Option<PathBuf>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        resolve_startup_model_path_for_os(
+            args,
+            env_lookup,
+            settings,
+            exe_dir,
+            data_dir,
+            cfg!(target_os = "macos"),
+        )
     }
 }
 
@@ -328,10 +539,12 @@ pub fn run_backend_main() -> ExitCode {
     use crate::http::bind::bind_exclusive_loopback_range;
     use crate::http::discovery::write_discovery_atomic;
     use crate::http::{build_http_router, AppState, HttpOptions, SettingsHub};
+    #[cfg(windows)]
+    use config_resolve::resolve_pipe_name;
     use config_resolve::{
-        non_empty, resolve_assets_dir, resolve_data_dir, resolve_effective_device,
-        resolve_host_and_port, resolve_pipe_name, resolve_startup_model_path,
-        resolve_user_words_path,
+        non_empty, resolve_assets_dir, resolve_bundled_model_dir, resolve_data_dir,
+        resolve_effective_device, resolve_host_and_port, resolve_startup_model_path,
+        resolve_user_words_path, resolve_web_dist_dir,
     };
 
     // Step 1: Wait for previous backend instance if requested (and clear LLM_IME_WAIT_PID).
@@ -346,15 +559,34 @@ pub fn run_backend_main() -> ExitCode {
 
     let data_dir = resolve_data_dir(&env_lookup);
     let assets_dir = resolve_assets_dir(&args, &env_lookup, exe_dir.as_deref());
+    #[cfg(unix)]
+    let pipe_name = {
+        // SAFETY: geteuid() is always safe to call and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        llm_ime_proto::resolve_unix_socket_path(
+            &data_dir,
+            uid,
+            non_empty(&env_lookup, "LLM_IME_PIPE").as_deref(),
+        )
+        .to_string_lossy()
+        .into_owned()
+    };
+    #[cfg(windows)]
     let pipe_name = resolve_pipe_name(&env_lookup);
+    #[cfg(all(not(unix), not(windows)))]
+    let pipe_name = String::new();
 
     let settings_path = data_dir.join("settings.json");
     let settings = BackendSettings::load_lenient(&settings_path, env_lookup);
     let settings_hub = Arc::new(SettingsHub::new(settings_path, settings.clone()));
 
-    let Some(model_path) =
-        resolve_startup_model_path(&args, &env_lookup, &settings, exe_dir.as_deref())
-    else {
+    let Some(model_path) = resolve_startup_model_path(
+        &args,
+        &env_lookup,
+        &settings,
+        exe_dir.as_deref(),
+        Some(&data_dir),
+    ) else {
         eprintln!(
             "llm-ime-backend: model path not configured (pass argv[1], set LLM_IME_MODEL / LLM_IME_MODEL_PATH, or place a .gguf in backend/model)"
         );
@@ -424,7 +656,7 @@ pub fn run_backend_main() -> ExitCode {
 
     let guard_for_devices = Arc::clone(&backend_guard);
     let exit_code = rt.block_on(async move {
-        // Step 3: Bind first-instance LIM2 named pipe BEFORE publishing discovery.
+        // Step 3: Bind first-instance LIM2 transport BEFORE publishing discovery.
         #[cfg(windows)]
         let pipe_server = match crate::pipe::create_lim2_pipe_server(&pipe_name, true) {
             Ok(s) => s,
@@ -433,6 +665,17 @@ pub fn run_backend_main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        #[cfg(unix)]
+        let unix_server =
+            match crate::pipe::bind_lim2_unix_listener(std::path::Path::new(&pipe_name)) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "llm-ime-backend: failed to bind LIM2 unix socket {pipe_name}: {err}"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
 
         let (host, start_port) = resolve_host_and_port(&env_lookup);
         let (listener, bind_host, bound_port) =
@@ -461,22 +704,25 @@ pub fn run_backend_main() -> ExitCode {
             started_at: Some(nanos.to_string()),
         };
 
-        // Step 4: Publish runtime/server.json only after the first-instance pipe is listening.
+        // Step 4: Publish runtime/server.json only after the first-instance listener is ready.
         if let Err(err) = write_discovery_atomic(&discovery_path, &discovery) {
             eprintln!("llm-ime-backend: failed to write discovery file: {err}");
             return ExitCode::FAILURE;
         }
 
-        let web_dist = non_empty(&env_lookup, "LLM_IME_WEB_DIST")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                exe_dir
-                    .as_deref()
-                    .map(|d| d.join("web"))
-                    .filter(|p| p.is_dir())
-                    .unwrap_or_else(|| assets_dir.join("web"))
-            });
+        let web_dist = resolve_web_dist_dir(&env_lookup, exe_dir.as_deref(), &assets_dir);
+        let extra_model_dirs = if cfg!(target_os = "macos") {
+            resolve_bundled_model_dir(exe_dir.as_deref())
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let shared_secret = non_empty(&env_lookup, "LLM_IME_SECRET");
+        #[cfg(unix)]
+        let discovery_for_signal = discovery_path.clone();
+        #[cfg(unix)]
+        let instance_for_signal = instance_id.clone();
 
         let mut raw_state = AppState::new(
             Arc::clone(&core),
@@ -486,6 +732,7 @@ pub fn run_backend_main() -> ExitCode {
                 web_dist,
                 discovery_path: Some(discovery_path),
                 model_dir: None,
+                extra_model_dirs,
                 package_env_path: None,
                 loaded_model_path: model_path.to_string_lossy().into_owned(),
                 instance_id,
@@ -503,11 +750,15 @@ pub fn run_backend_main() -> ExitCode {
         {
             raw_state.restart_spawner = Some(Arc::new(spawn_windows_restart));
         }
+        #[cfg(unix)]
+        {
+            raw_state.restart_spawner = Some(Arc::new(spawn_macos_restart));
+        }
         let app_state = Arc::new(raw_state);
         let router = build_http_router(app_state);
         let cancel_map = Arc::new(crate::pipe::SessionCancelMap::new());
 
-        // Step 5: Serve HTTP (with ConnectInfo<SocketAddr>) and LIM2 named pipe concurrently.
+        // Step 5: Serve HTTP (with ConnectInfo<SocketAddr>) and LIM2 transport concurrently.
         #[cfg(windows)]
         {
             tokio::select! {
@@ -534,7 +785,46 @@ pub fn run_backend_main() -> ExitCode {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let _ = pipe_name;
+            let core_for_signal = Arc::clone(&core);
+            tokio::select! {
+                res = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                ) => {
+                    if let Err(err) = res {
+                        eprintln!("llm-ime-backend: HTTP server error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                res = crate::pipe::run_lim2_unix_listener(
+                    unix_server,
+                    Arc::clone(&core),
+                    Arc::clone(&settings_hub),
+                    cancel_map,
+                ) => {
+                    if let Err(err) = res {
+                        eprintln!("llm-ime-backend: LIM2 unix socket error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                () = wait_unix_termination_signal() => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = core_for_signal.flush_user_words_bounded(
+                            crate::http::state::QUIT_FLUSH_BOUND,
+                        );
+                        let _ = crate::http::discovery::remove_discovery_if_owned(
+                            &discovery_for_signal,
+                            &instance_for_signal,
+                        );
+                    })
+                    .await;
+                }
+            }
+        }
+        #[cfg(all(not(windows), not(unix)))]
         {
             let _ = cancel_map;
             let _ = pipe_name;
@@ -573,8 +863,10 @@ mod tests {
     use llm_ime_proto::{BackendSettings, DevicePreference};
 
     use super::config_resolve::{
-        resolve_assets_dir, resolve_data_dir, resolve_effective_device, resolve_host_and_port,
-        resolve_pipe_name, resolve_startup_model_path, resolve_user_words_path,
+        load_startup_catalog_for_os, resolve_assets_dir, resolve_data_dir,
+        resolve_data_dir_for_os, resolve_effective_device, resolve_host_and_port,
+        resolve_pipe_name, resolve_startup_model_path, resolve_startup_model_path_for_os,
+        resolve_user_words_path, resolve_web_dist_dir,
     };
 
     fn map_lookup<'a>(map: &'a HashMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
@@ -730,19 +1022,37 @@ mod tests {
 
         // 5. Catalog default fallback
         assert_eq!(
-            resolve_startup_model_path(&["exe".into()], &map_lookup(&empty), &settings, Some(&dir)),
+            resolve_startup_model_path(
+                &["exe".into()],
+                &map_lookup(&empty),
+                &settings,
+                Some(&dir),
+                None,
+            ),
             Some(beta.clone())
         );
 
         // 4. Validated leaf settings.model overrides catalog default; traversal leaf rejected
         settings.model = "alpha.gguf".to_owned();
         assert_eq!(
-            resolve_startup_model_path(&["exe".into()], &map_lookup(&empty), &settings, Some(&dir)),
+            resolve_startup_model_path(
+                &["exe".into()],
+                &map_lookup(&empty),
+                &settings,
+                Some(&dir),
+                None,
+            ),
             Some(alpha)
         );
         settings.model = "../evil.gguf".to_owned();
         assert_eq!(
-            resolve_startup_model_path(&["exe".into()], &map_lookup(&empty), &settings, Some(&dir)),
+            resolve_startup_model_path(
+                &["exe".into()],
+                &map_lookup(&empty),
+                &settings,
+                Some(&dir),
+                None,
+            ),
             Some(beta)
         );
 
@@ -750,7 +1060,13 @@ mod tests {
         settings.model = "alpha.gguf".to_owned();
         let env_mp = HashMap::from([("LLM_IME_MODEL_PATH", "/models/from_model_path.gguf")]);
         assert_eq!(
-            resolve_startup_model_path(&["exe".into()], &map_lookup(&env_mp), &settings, Some(&dir)),
+            resolve_startup_model_path(
+                &["exe".into()],
+                &map_lookup(&env_mp),
+                &settings,
+                Some(&dir),
+                None,
+            ),
             Some(PathBuf::from("/models/from_model_path.gguf"))
         );
 
@@ -764,7 +1080,8 @@ mod tests {
                 &["exe".into()],
                 &map_lookup(&env_both),
                 &settings,
-                Some(&dir)
+                Some(&dir),
+                None,
             ),
             Some(PathBuf::from("/models/from_model.gguf"))
         );
@@ -775,11 +1092,128 @@ mod tests {
                 &["exe".into(), "/models/from_argv1.gguf".into()],
                 &map_lookup(&env_both),
                 &settings,
-                Some(&dir)
+                Some(&dir),
+                None,
             ),
             Some(PathBuf::from("/models/from_argv1.gguf"))
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_bundle_paths_data_dir_and_dual_dir_catalog() {
+        let with_home = HashMap::from([("HOME", "/Users/alice")]);
+        assert_eq!(
+            resolve_data_dir_for_os(&map_lookup(&with_home), true),
+            PathBuf::from("/Users/alice/Library/Application Support/llm-ime")
+        );
+        assert_eq!(
+            resolve_data_dir_for_os(&map_lookup(&with_home), false),
+            PathBuf::from("data")
+        );
+        let with_override = HashMap::from([
+            ("HOME", "/Users/alice"),
+            ("LLM_IME_DATA_DIR", "/tmp/mac-data-override"),
+        ]);
+        assert_eq!(
+            resolve_data_dir_for_os(&map_lookup(&with_override), true),
+            PathBuf::from("/tmp/mac-data-override")
+        );
+
+        let root = temp_startup_dir("macos_bundle");
+        let helpers_dir = root.join("LlmIme.app/Contents/Helpers");
+        let res_dir = root.join("LlmIme.app/Contents/Resources");
+        let res_assets = res_dir.join("assets");
+        let res_web = res_dir.join("web");
+        let res_model = res_dir.join("model");
+        let data_dir = root.join("user-data");
+        let user_models = data_dir.join("models");
+        fs::create_dir_all(&helpers_dir).expect("create helpers dir");
+        fs::create_dir_all(&res_assets).expect("create res assets");
+        fs::create_dir_all(&res_web).expect("create res web");
+        fs::create_dir_all(&user_models).expect("create user models");
+
+        let empty = HashMap::new();
+        assert_eq!(
+            resolve_assets_dir(&["exe".into()], &map_lookup(&empty), Some(&helpers_dir)),
+            res_assets
+        );
+        assert_eq!(
+            resolve_web_dist_dir(&map_lookup(&empty), Some(&helpers_dir), &res_assets),
+            res_web
+        );
+
+        // User-dir-only catalog when Contents/Resources/model is absent (bundle_default_model=false)
+        let user_only = user_models.join("user-only.gguf");
+        fs::write(&user_only, b"u").expect("write user-only.gguf");
+        let user_only_catalog = load_startup_catalog_for_os(
+            &map_lookup(&empty),
+            Some(&helpers_dir),
+            Some(&data_dir),
+            true,
+        );
+        assert!(user_only_catalog.error.is_empty(), "unexpected error: {}", user_only_catalog.error);
+        assert_eq!(user_only_catalog.dir, user_models.to_string_lossy());
+        assert_eq!(
+            user_only_catalog.resolved_path_for_id("user-only.gguf"),
+            Some(user_only.clone())
+        );
+
+        let mut settings = BackendSettings::default();
+        assert_eq!(
+            resolve_startup_model_path_for_os(
+                &["exe".into()],
+                &map_lookup(&empty),
+                &settings,
+                Some(&helpers_dir),
+                Some(&data_dir),
+                true,
+            ),
+            Some(user_only.clone())
+        );
+
+        // Now add bundled Contents/Resources/model with a default and a colliding filename
+        fs::create_dir_all(&res_model).expect("create res model");
+        let bundled_default = res_model.join("bundled-default.gguf");
+        let bundled_dup = res_model.join("user-only.gguf");
+        fs::write(&bundled_default, b"b").expect("write bundled-default.gguf");
+        fs::write(&bundled_dup, b"dup").expect("write bundled dup");
+        fs::write(res_model.join("model-default.txt"), "bundled-default.gguf\n")
+            .expect("write bundled model-default.txt");
+
+        let dual_catalog = load_startup_catalog_for_os(
+            &map_lookup(&empty),
+            Some(&helpers_dir),
+            Some(&data_dir),
+            true,
+        );
+        assert!(dual_catalog.error.is_empty());
+        assert_eq!(dual_catalog.entries.len(), 2);
+        // User directory wins on duplicate filename
+        assert_eq!(
+            dual_catalog.resolved_path_for_id("user-only.gguf"),
+            Some(user_only.clone())
+        );
+        assert_eq!(
+            dual_catalog.resolved_path_for_id("bundled-default.gguf"),
+            Some(bundled_default.clone())
+        );
+        assert_eq!(dual_catalog.default_id, "bundled-default.gguf");
+
+        settings.model = "bundled-default.gguf".to_owned();
+        assert_eq!(
+            resolve_startup_model_path_for_os(
+                &["exe".into()],
+                &map_lookup(&empty),
+                &settings,
+                Some(&helpers_dir),
+                Some(&data_dir),
+                true,
+            ),
+            Some(bundled_default)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

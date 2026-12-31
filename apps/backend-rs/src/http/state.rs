@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use llm_ime_be_core::{BackendCore, DeviceBackend, DeviceInfo, DeviceKind, InferenceEngine};
 use llm_ime_proto::{
     BackendSettings, BackendSettingsPatch, FrontendSettings, FrontendSettingsPatch, ModelCatalog,
-    merge_env_file_lines, remove_env_file_entry, scan_model_catalog,
+    merge_env_file_lines, remove_env_file_entry, scan_model_catalog, scan_model_catalog_multi,
 };
 use tokio::sync::watch;
 
@@ -321,6 +321,7 @@ pub struct HttpOptions {
     pub web_dist: PathBuf,
     pub discovery_path: Option<PathBuf>,
     pub model_dir: Option<PathBuf>,
+    pub extra_model_dirs: Vec<PathBuf>,
     pub package_env_path: Option<PathBuf>,
     pub loaded_model_path: String,
     pub instance_id: String,
@@ -371,17 +372,74 @@ impl<E: InferenceEngine + 'static> AppState<E> {
     }
 
     pub fn load_catalog(&self) -> ModelCatalog {
+        self.load_catalog_for_os(cfg!(target_os = "macos"))
+    }
+
+    pub fn load_catalog_for_os(&self, is_macos: bool) -> ModelCatalog {
         let env_dir = std::env::var("LLM_IME_MODEL_DIR")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let dir = self.options.model_dir.clone().or(env_dir).or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|p| p.join("model")))
-                .filter(|p| p.is_dir())
-        });
+        let has_explicit_dir = self.options.model_dir.is_some() || env_dir.is_some();
+        if has_explicit_dir && self.options.extra_model_dirs.is_empty() {
+            let dir = self.options.model_dir.clone().or(env_dir);
+            let default_file = dir
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|p| p.join("model-default.txt"));
+            return scan_model_catalog(dir.as_deref(), default_file.as_deref());
+        }
+
+        if is_macos || !self.options.extra_model_dirs.is_empty() {
+            let user_dir = self
+                .options
+                .model_dir
+                .clone()
+                .or(env_dir)
+                .unwrap_or_else(|| self.options.data_dir.join("models"));
+            let mut extra_dirs: Vec<PathBuf> = self.options.extra_model_dirs.clone();
+            let exe_dir = if is_macos {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(PathBuf::from))
+            } else {
+                None
+            };
+            if let Some(exe_dir) = exe_dir {
+                if let Some(res_model) = exe_dir
+                    .parent()
+                    .map(|p| p.join("Resources").join("model"))
+                    .filter(|p| p.is_dir() && p != &user_dir && !extra_dirs.contains(p))
+                {
+                    extra_dirs.push(res_model);
+                }
+                let exe_model = exe_dir.join("model");
+                if exe_model.is_dir() && exe_model != user_dir && !extra_dirs.contains(&exe_model) {
+                    extra_dirs.push(exe_model);
+                }
+            }
+            let mut scan_dirs: Vec<&Path> = Vec::with_capacity(1 + extra_dirs.len());
+            scan_dirs.push(user_dir.as_path());
+            for extra in &extra_dirs {
+                scan_dirs.push(extra.as_path());
+            }
+            let mut default_files: Vec<PathBuf> = Vec::with_capacity(1 + extra_dirs.len() * 2);
+            default_files.push(user_dir.join("model-default.txt"));
+            for extra in &extra_dirs {
+                default_files.push(extra.join("model-default.txt"));
+                if let Some(parent) = extra.parent() {
+                    default_files.push(parent.join("model-default.txt"));
+                }
+            }
+            let default_refs: Vec<&Path> = default_files.iter().map(PathBuf::as_path).collect();
+            return scan_model_catalog_multi(&user_dir, &scan_dirs, &default_refs);
+        }
+
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.join("model")))
+            .filter(|p| p.is_dir());
         let default_file = dir
             .as_deref()
             .and_then(Path::parent)

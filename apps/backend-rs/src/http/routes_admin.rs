@@ -430,14 +430,20 @@ pub async fn post_settings<E: InferenceEngine + 'static>(
             let sync = if applied.model.is_empty() {
                 sync_env_removal(&st.options.data_dir, "LLM_IME_MODEL")
             } else {
-                let catalog_dir = model_catalog
+                let full_path = model_catalog
                     .as_ref()
-                    .map(|c| c.dir.clone())
-                    .unwrap_or_default();
-                let full_path = Path::new(&catalog_dir)
-                    .join(&applied.model)
-                    .to_string_lossy()
-                    .into_owned();
+                    .and_then(|c| c.resolved_path_for_id(&applied.model))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        let catalog_dir = model_catalog
+                            .as_ref()
+                            .map(|c| c.dir.clone())
+                            .unwrap_or_default();
+                        Path::new(&catalog_dir)
+                            .join(&applied.model)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                 sync_env_entries(&st.options.data_dir, &[("LLM_IME_MODEL", &full_path)])
             };
             let current_path = st.current_model_path();
@@ -489,11 +495,8 @@ pub async fn post_backend_restart<E: InferenceEngine + 'static>(
         );
         if !settings.model.is_empty() {
             let catalog = st.load_catalog();
-            if catalog.is_model_id(&settings.model) {
-                let full_path = Path::new(&catalog.dir)
-                    .join(&settings.model)
-                    .to_string_lossy()
-                    .into_owned();
+            if let Some(resolved) = catalog.resolved_path_for_id(&settings.model) {
+                let full_path = resolved.to_string_lossy().into_owned();
                 let _ = sync_env_entries(&st.options.data_dir, &[("LLM_IME_MODEL", &full_path)]);
             }
         }

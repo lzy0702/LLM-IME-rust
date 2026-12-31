@@ -181,6 +181,7 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
         web_dist: web_dist.clone(),
         discovery_path: Some(discovery_path.clone()),
         model_dir: Some(model_dir.clone()),
+        extra_model_dirs: Vec::new(),
         package_env_path: Some(root.join("package.env")),
         loaded_model_path: model_a.to_string_lossy().into_owned(),
         instance_id: instance_id.clone(),
@@ -560,3 +561,216 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
     server_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn startup_and_admin_routes_switch_across_user_and_bundled_models_and_scrub_restart_env() {
+    use std::sync::Mutex;
+
+    let root = unique_temp_dir("dual_dir");
+    let data_dir = root.join("data");
+    let user_models = data_dir.join("models");
+    let bundled_dir = root.join("bundle/Contents/Resources/model");
+    let runtime_dir = data_dir.join("runtime");
+    let web_dist = root.join("web");
+    let assets_dir = ensure_linux_test_assets();
+
+    fs::create_dir_all(&user_models).expect("create user models dir");
+    fs::create_dir_all(&bundled_dir).expect("create bundled model dir");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    fs::create_dir_all(&web_dist).expect("create web dist");
+
+    let user_custom = user_models.join("user-custom.gguf");
+    let bundled_default = bundled_dir.join("bundled-default.gguf");
+    fs::write(&user_custom, b"user").expect("write user-custom.gguf");
+    fs::write(&bundled_default, b"bundled").expect("write bundled-default.gguf");
+    fs::write(bundled_dir.join("model-default.txt"), "bundled-default.gguf\n")
+        .expect("write bundled model-default.txt");
+
+    let restart_script = root.join("restart.sh");
+    fs::write(&restart_script, "#!/bin/sh\nexit 0\n").expect("write restart.sh");
+    fs::write(
+        runtime_dir.join("backend-launch.txt"),
+        format!(
+            "{}\n{}\n\n\n\\\\.\\pipe\\llm_ime_s0\n",
+            restart_script.display(),
+            root.display()
+        ),
+    )
+    .expect("write backend-launch.txt");
+
+    let assets = Arc::new(LinguisticAssets::load(&assets_dir).expect("load assets"));
+    let settings = BackendSettings::default();
+    let backend = Arc::new(
+        BackendCore::new(
+            build_mock_engine(),
+            assets,
+            &settings,
+            Some(data_dir.join("user-words.json")),
+        )
+        .expect("create BackendCore"),
+    );
+
+    let (tokio_listener, _host, port) =
+        bind_exclusive_loopback_range("127.0.0.1", 0).expect("bind port");
+    let settings_hub = Arc::new(SettingsHub::new(data_dir.join("settings.json"), settings));
+
+    let uds_pipe = "/tmp/llm-ime-test/lim2.sock".to_owned();
+    let options = HttpOptions {
+        data_dir: data_dir.clone(),
+        web_dist,
+        discovery_path: None,
+        model_dir: Some(user_models.clone()),
+        extra_model_dirs: vec![bundled_dir.clone()],
+        package_env_path: Some(root.join("package.env")),
+        loaded_model_path: bundled_default.to_string_lossy().into_owned(),
+        instance_id: "dual-dir-test".to_owned(),
+        port,
+        url: format!("http://127.0.0.1:{port}"),
+        shared_secret: None,
+        session_ttl_ms: Some(123_456),
+        pipe_name: Some(uds_pipe.clone()),
+    };
+
+    let captured_pipe: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_pipe_cb = Arc::clone(&captured_pipe);
+    let exit_notify = Arc::new(Notify::new());
+    let notify_cb = Arc::clone(&exit_notify);
+
+    let mut state = AppState::new(Arc::clone(&backend), Arc::clone(&settings_hub), options);
+    state.restart_spawner = Some(Arc::new(move |_cfg, _data, pipe| {
+        *captured_pipe_cb.lock().expect("lock pipe") = Some(pipe.to_owned());
+        true
+    }));
+    state.exit_callback = Arc::new(move || {
+        notify_cb.notify_waiters();
+    });
+    let state = Arc::new(state);
+    let router = build_http_router(state);
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tokio_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 1. GET /api/models returns merged 2 entries with catalogDir == data_dir/models
+    let resp = send_raw_request(port, "GET", "/api/models", &[], "").await;
+    assert_eq!(resp.status, 200);
+    let body = resp.json();
+    assert_eq!(
+        body["catalogDir"].as_str(),
+        Some(user_models.to_string_lossy().as_ref())
+    );
+    assert_eq!(body["defaultId"].as_str(), Some("bundled-default.gguf"));
+    assert_eq!(body["current"]["id"].as_str(), Some("bundled-default.gguf"));
+    let models = body["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 2);
+
+    let env_path = data_dir.join("backend-launch.env");
+
+    // 2. POST /api/settings selecting bundled-default.gguf writes the bundled absolute path
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "model": "bundled-default.gguf" }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let env_text = fs::read_to_string(&env_path).expect("read backend-launch.env");
+    assert!(
+        env_text.contains(&format!("LLM_IME_MODEL={}", bundled_default.display())),
+        "expected bundled path in env file, got: {env_text}"
+    );
+
+    // 3. POST /api/settings selecting user-custom.gguf writes the user absolute path
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "model": "user-custom.gguf" }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let env_text = fs::read_to_string(&env_path).expect("read backend-launch.env");
+    assert!(
+        env_text.contains(&format!("LLM_IME_MODEL={}", user_custom.display())),
+        "expected user path in env file, got: {env_text}"
+    );
+
+    // 4. POST /api/settings clearing model removes LLM_IME_MODEL; restart passes UDS pipe path
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "model": "" }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let env_text = fs::read_to_string(&env_path).expect("read backend-launch.env");
+    assert!(
+        !env_text.contains("LLM_IME_MODEL="),
+        "expected LLM_IME_MODEL removed, got: {env_text}"
+    );
+
+    let resp = send_raw_request(port, "POST", "/api/backend/restart", &[], "{}").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        captured_pipe.lock().expect("lock pipe").as_deref(),
+        Some(uds_pipe.as_str()),
+        "restart_spawner must receive Unix socket path, never Windows named pipe"
+    );
+    tokio::time::timeout(Duration::from_millis(500), exit_notify.notified())
+        .await
+        .expect("exit callback after restart");
+
+    server_task.abort();
+
+    // 5. User-dir-only catalog when Contents/Resources/model is absent (macOS policy)
+    let user_only_data = root.join("user-only-data");
+    let user_only_models = user_only_data.join("models");
+    fs::create_dir_all(&user_only_models).expect("create user-only models dir");
+    let user_only_gguf = user_only_models.join("user-only.gguf");
+    fs::write(&user_only_gguf, b"only").expect("write user-only.gguf");
+
+    let user_only_state = AppState::new(
+        backend,
+        settings_hub,
+        HttpOptions {
+            data_dir: user_only_data,
+            web_dist: root.join("web"),
+            discovery_path: None,
+            model_dir: None,
+            extra_model_dirs: Vec::new(),
+            package_env_path: None,
+            loaded_model_path: user_only_gguf.to_string_lossy().into_owned(),
+            instance_id: "user-only-test".to_owned(),
+            port: 0,
+            url: String::new(),
+            shared_secret: None,
+            session_ttl_ms: None,
+            pipe_name: Some(uds_pipe),
+        },
+    );
+    let catalog = user_only_state.load_catalog_for_os(true);
+    assert!(
+        catalog.error.is_empty(),
+        "expected no catalog error when only user dir exists, got: {}",
+        catalog.error
+    );
+    assert_eq!(
+        catalog.dir,
+        user_only_models.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        catalog.resolved_path_for_id("user-only.gguf"),
+        Some(user_only_gguf)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
