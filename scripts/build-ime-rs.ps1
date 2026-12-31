@@ -146,18 +146,44 @@ if ($LASTEXITCODE -ne 0) {
 }
 $actualExports = @()
 $inExportsTable = $false
+$numFunctions = $null
+$numNames = $null
 foreach ($line in $exportsOut) {
   $text = [string]$line
-  if ($text -match '^\s*ordinal\s+hint\s+RVA\s+name\s*$') {
-    $inExportsTable = $true
+  if (-not $inExportsTable) {
+    if ($text -match '^\s*(\d+)\s+number of functions\s*$') {
+      $numFunctions = [int]$Matches[1]
+      continue
+    }
+    if ($text -match '^\s*(\d+)\s+number of names\s*$') {
+      $numNames = [int]$Matches[1]
+      continue
+    }
+    if ($text -match '^\s*ordinal\s+hint\s+RVA\s+name\s*$') {
+      $inExportsTable = $true
+      continue
+    }
     continue
   }
-  if (-not $inExportsTable) { continue }
   if ($text -match '^\s*Summary\s*$') { break }
+  if ([string]::IsNullOrWhiteSpace($text)) { continue }
   if ($text -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
-    $sym = $Matches[1]
-    $actualExports += $sym
+    $actualExports += $Matches[1]
+  } elseif ($text -match '^\s*\d+\s+[0-9A-Fa-f]+\s+(\S+)\s+\(forwarded to') {
+    $actualExports += $Matches[1]
+  } elseif ($text -match '^\s*\d+\s+[0-9A-Fa-f]+\s+(\[NONAME\])') {
+    $actualExports += $Matches[1]
+  } else {
+    throw ("Unrecognized line in dumpbin /exports table for {0}: '{1}'" -f $stagedDll, $text)
   }
+}
+if ($null -ne $numFunctions -and $numFunctions -ne $expectedExports.Count) {
+  throw ("Export function count mismatch in {0}: expected {1}, got {2}" -f `
+    $stagedDll, $expectedExports.Count, $numFunctions)
+}
+if ($null -ne $numNames -and $numNames -ne $expectedExports.Count) {
+  throw ("Export name count mismatch in {0}: expected {1}, got {2}" -f `
+    $stagedDll, $expectedExports.Count, $numNames)
 }
 $actualSorted = @($actualExports | Sort-Object)
 $expectedSorted = @($expectedExports | Sort-Object)
@@ -175,7 +201,7 @@ $actualDeps = @()
 $inDepsSection = $false
 foreach ($line in $depsOut) {
   $text = [string]$line
-  if ($text -match 'Image has the following dependencies:') {
+  if ($text -match 'Image has the following (delay load )?dependencies:') {
     $inDepsSection = $true
     continue
   }
