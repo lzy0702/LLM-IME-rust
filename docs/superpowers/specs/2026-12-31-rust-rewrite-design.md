@@ -538,13 +538,20 @@ pub trait InferenceEngine: Send {
      - *扩展 Batch 与解码（8）*：`llama_batch_ext_init`、`llama_batch_ext_free`、`llama_batch_ext_clear`、`llama_batch_ext_add_token`、`llama_batch_ext_set_pos`、`llama_batch_ext_set_output_logits`、`llama_process`（`LLAMA_PROCESS_TYPE_DECODE`）、`llama_get_logits_ith`
      - *KV 内存与序列快照（6）*：`llama_get_memory`、`llama_memory_clear`、`llama_memory_seq_rm`、`llama_state_seq_get_size`、`llama_state_seq_get_data`、`llama_state_seq_set_data`
    - 预生成的 Rust 绑定文件随仓库提交，附带 `sizeof` / `offsetof` 布局校验测试；当设置 `LLM_IME_TOOLS_ROOT` 时支持按需验证头文件一致性。
-2. **两阶段设备初始化与 `ggml-cuda.dll` 默认随包动态加载（修复 CUDA 预加载静态缓存 Bug + 决策 `2B`）**：
-   - **阶段 1（`prepare_device_env`，单线程 `main` 入口，`llama_backend_init` 之前）**：解析设备偏好（显式环境变量 `LLM_IME_DEVICE`/`LLM_IME_BACKEND` > `settings.json` `device` > `"auto"`）；若目标为 `Npu` 或 `IGpu`/`Auto`，在此阶段设置进程环境变量 `GGML_OPENVINO_DEVICE`（`"NPU"` 或 `"GPU.0"`，尊重外部已设置的同前缀值）。**严禁在此阶段调用任何 `ggml_backend_dev_*` 查询或缓存设备列表！**
-   - **执行 `llama_backend_init()`**：在 `GGML_BACKEND_DL=ON` 下由 `ggml_backend_load_all()` 动态尝试加载 exe 目录下的 `ggml-cpu-<isa>.dll`、`ggml-openvino.dll` 与默认随包分发的 `ggml-cuda.dll`。在无 NVIDIA 驱动（缺 `nvcuda.dll`）或未安装 CUDA Runtime（缺 `cudart64_*.dll` / `cublas64_*.dll` / `cublasLt64_*.dll`）的机器上，Windows `LoadLibraryExW` 返回 `ERROR_MOD_NOT_FOUND`，`ggml_backend_load_all()` 静默跳过 `ggml-cuda.dll` 而不报错、不中断，CPU 与 OpenVINO `GPU.0`/`NPU` 正常运行且 `/api/devices` 如实报告 `dgpu.available = false`。
-   - **阶段 2（`resolve_and_pin_device`，`llama_backend_init` 之后）**：实时遍历 `ggml_backend_dev_count()`：
-     - `DGpu`：查找 `type == GPU && name.starts_with("CUDA")` 设备，命中则置 `n_gpu_layers = 999` 并固定 `params.devices`（含末尾 `null` 哨兵），未命中则回退 `Cpu`（`"CPU (dGPU/CUDA unavailable, fallback)"`）。
-     - `IGpu` / `Npu`：查找 `name.starts_with("OPENVINO")` 且描述匹配 `"GPU"`/`"NPU"` 的设备；**若偏好为 `"auto"` 且当前机器无可用 OpenVINO `GPU.0` 设备，立即优雅回退至原生 `ggml-cpu`**（避免在无核显机器上陷入数千秒编译或 `GGML_ABORT`）。
-     - `Cpu`：置 `n_gpu_layers = 0` 并将 `params.devices` 显式锁定在 `GGML_BACKEND_DEVICE_TYPE_CPU` 设备上（防止混链 OpenVINO 时误选 OpenVINO CPU 插件）。
+2. **两阶段设备初始化与 Option A（`CPU + Vulkan + CUDA`，免捆绑 OpenVINO，NPU 暂不支持）**：
+   - **阶段 1（`prepare_device_env`，单线程 `main` 入口，`llama_backend_init` 之前）**：仅解析设备偏好（显式环境变量 `LLM_IME_DEVICE`/`LLM_IME_BACKEND` > `settings.json` `device` > `"auto"`），**严禁在此阶段调用任何 `ggml_backend_dev_*` 查询或缓存设备列表！**
+   - **执行 `llama_backend_init()`**：在 `GGML_BACKEND_DL=ON` 下由 `ggml_backend_load_all()` 动态尝试加载 exe 目录下的 `ggml-cpu-<isa>.dll`、`ggml-vulkan.dll`（核显与通用独显，复用系统显卡驱动自带的 `vulkan-1.dll`）与默认随包分发的 `ggml-cuda.dll`。在无 NVIDIA 驱动（缺 `nvcuda.dll`）或未安装 CUDA Runtime（缺 `cudart64_*.dll` / `cublas64_*.dll` / `cublasLt64_*.dll`）的机器上，Windows `LoadLibraryExW` 返回 `ERROR_MOD_NOT_FOUND`，`ggml_backend_load_all()` 静默跳过 `ggml-cuda.dll` 而不报错、不中断；CPU 与 Vulkan（Intel/AMD 核显及 AMD/Intel/回退 N 卡独显）正常运行，无需约 250 MB OpenVINO 运行库与冷启动图预编译。
+   - **阶段 2（`resolve_and_pin_device`，`llama_backend_init` 之后）**：实时遍历 `ggml_backend_dev_count()`，按 `ggml-backend.h` 设备类型枚举（`GGML_BACKEND_DEVICE_TYPE_CPU = 0`、`GPU = 1`、`IGPU = 2`）匹配：
+     - `is_cpu`: `dev_type == 0`
+     - `is_cuda_dgpu`: `dev_type == 1 && name.starts_with("CUDA")`
+     - `is_vulkan_dgpu`: `dev_type == 1 && name.starts_with("Vulkan")`
+     - `is_vulkan_igpu`: `dev_type == 2 && name.starts_with("Vulkan")`
+     - 选择策略：
+       - `Cpu`：置 `n_gpu_layers = 0`，锁定全部 `is_cpu` 设备（`backend = Cpu`）。
+       - `IGpu`：首选首个 `is_vulkan_igpu`（`n_gpu_layers = 999`，`backend = Vulkan`，`name = "iGPU (Vulkan): <desc>"`）；无可用核显时优雅回退 `Cpu`（`"CPU (iGPU/Vulkan unavailable, fallback)"`）。
+       - `DGpu`：优先级 1 为首个 `is_cuda_dgpu`（`backend = Cuda`，`n_gpu_layers = 999`，`name = "NVIDIA dGPU (CUDA): <desc>"`）；优先级 2 为首个 `is_vulkan_dgpu`（`backend = Vulkan`，`n_gpu_layers = 999`，`name = "dGPU (Vulkan): <desc>"`）；均不可用时优雅回退 `Cpu`（`"CPU (dGPU unavailable, fallback)"`）。
+       - `Npu`：当前版本暂不支持，优雅回退 `Cpu`（`"CPU (NPU unsupported, fallback)"`），`/api/devices` 如实上报 `npu.available = false`（附 `note: "暂不支持 NPU 推理"`）。
+       - `Auto`：`is_vulkan_igpu` → `is_cuda_dgpu` → `is_vulkan_dgpu` → `Cpu`（锁定 `is_cpu`，`n_gpu_layers = 0`）。
 
 ### 7.3 `apps/backend-rs`：HTTP 服务、命名管道服务端、异步持久化与进程生命周期
 
@@ -558,7 +565,7 @@ pub trait InferenceEngine: Send {
      ⑤ `OPTIONS` 预检直接返回 `204`（允许 `GET, POST, OPTIONS` 与 `Content-Type, Authorization`）；`/api/ime/*` 路由在配置了非空 `LLM_IME_SHARED_SECRET`（或 `LIME_SHARED_SECRET`）时校验 `Authorization: Bearer <secret>`，不匹配返回 `401`（`{"error": "IME 接口未授权"}`）。
    - **全量路由表（核对自 `http_api.cpp:593-992` 与 `api-types.ts`）**：
      - `GET /api/status`：返回 `EngineStatus` **外加必选字段 `pid: u64` 与 `instanceId: String`**（供前端启动器核验身份）。
-     - `GET /api/devices`：基于阶段 2 真实 `ggml` 设备表返回 `cpu`/`igpu`/`npu`/`dgpu` 4 项 `DeviceStatus`（无 NPU 插件包如实返回 `npu.available = false`）。
+     - `GET /api/devices`：基于阶段 2 真实 `ggml` 设备表返回 `cpu`/`igpu`/`npu`/`dgpu` 4 项 `DeviceStatus`（`cpu` 可用；`igpu` 探测 Vulkan iGPU；`dgpu` 优先探测 CUDA else Vulkan dGPU；`npu` 如实返回 `available = false` 与 `note: "暂不支持 NPU 推理"`）。
      - `GET /api/models`：M26 `ScanModelCatalog`（枚举 `LLM_IME_MODEL_DIR` 或 `<exe_dir>/model` 下 `.gguf`/`.GGUF`，解析 `model-default.txt` 并复刻 VBS `package-env -> session-env` 顺序推导 `next { path, id, source }`）。
      - `GET /api/settings` & `POST /api/settings`：严格校验 PATCH，落盘 `settings.json`，实时推送 `ServerPush::SettingsChanged` 至所有活跃 `LIM2` 管道连接，并按需将 `LLM_IME_DEVICE`、`LLM_IME_CTX`/`LLM_IME_SLOTS=1`、`LLM_IME_MODEL` 镜像写入会话 `backend-launch.env`（返回 `deviceSync` / `contextSync` / `modelSync`）。
      - `POST /api/backend/restart`（无 `runtime/backend-launch.txt` 返回 `409`）与 `POST /api/quit-for-update?spawn=0|1`（返回 `{"quitting": true, "spawn": bool, "relaunched": bool}`）：响应刷出后在后台 500ms 退出流程内**先执行至多 250ms 有界 `flush_user_words`**，再执行 `remove_discovery_if_owned()` 并 `process::exit(0)`。
@@ -580,15 +587,15 @@ pub trait InferenceEngine: Send {
    - **首实例独占**：首实例必带 `FILE_FLAG_FIRST_PIPE_INSTANCE`（及 `PIPE_REJECT_REMOTE_CLIENTS`）；若返回 `ERROR_ACCESS_DENIED` 说明已有另一后端持有同名管道，立即打印明确错误并以退出码 `1` 退出，绝不静默混入他人管道。
 3. **异步 `user-words.json` 持久化锁序不变量**：
    - 严格单向锁序 **`persist_write_mu -> core_mu`**：后台刷盘线程（及 `flush_user_words`）先拿 `persist_write_mu`，再短暂获取 `core_mu` 仅拷贝内存词频与 N-gram 快照即刻释放 `core_mu`；耗时的 70.8 万静态词存在性探测、字典序排序、确定性 JSON 拼装、`.tmp` 写入与原子 `rename` 全部在 `core_mu` 之外完成，确保打字热路径零磁盘阻塞。失败按 `1s -> 2s -> ... -> 60s` 指数退避，满 8 次暂停直至下次新词触发，`Drop` 时执行 10s 有界等待刷盘。
-4. **启动五步曲**：① 读取并立刻清除 `LLM_IME_WAIT_PID`，对旧进程执行 `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject(..., 20_000)` 完成平滑重启交接；② 解析 `exe_dir`、不覆盖式加载仓库 `.env`、初始化 `SettingsStore` 并按 `argv[1] > LLM_IME_MODEL/PATH > 目录内合法 settings.model > 默认路径` 解析模型；③ 执行两阶段设备初始化；④ 初始化引擎与资产，若 `LLM_IME_PRECOMPILE=1` 则执行一次 `commit("你好", learn=false)` + `candidates("nihao")` 触发 OpenVINO 图编译落盘后调 `llama_backend_free()` 并以 `0` 退出；⑤ 启动 Axum HTTP 监听 + 创建首个命名管道监听实例，**仅在首管道创建成功的 `on_listening` 时机**原子发布 `runtime/server.json`。
+4. **启动五步曲**：① 读取并立刻清除 `LLM_IME_WAIT_PID`，对旧进程执行 `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject(..., 20_000)` 完成平滑重启交接；② 解析 `exe_dir`、不覆盖式加载仓库 `.env`、初始化 `SettingsStore` 并按 `argv[1] > LLM_IME_MODEL/PATH > 目录内合法 settings.model > 默认路径` 解析模型；③ 执行两阶段设备初始化；④ 初始化引擎与资产，若 `LLM_IME_PRECOMPILE=1` 则执行一次快速预热（`commit("你好", learn=false)` + `candidates("nihao")`）后调 `llama_backend_free()` 并以 `0` 退出（兼容历史调用方）；⑤ 启动 Axum HTTP 监听 + 创建首个命名管道监听实例，**仅在首管道创建成功的 `on_listening` 时机**原子发布 `runtime/server.json`。
 
 #### 7.3.1 二期分阶段实施里程碑（Stage 2.1 – 2.5）
 
 - **Stage 2.1（`llm-ime-proto` 后端配置/目录扩展）**：补齐 `BackendSettings`、`.env` VBS 语义读写、`ScanModelCatalog`，在 Linux 跑通全部 `settings_test.cpp` 对等用例。
 - **Stage 2.2（`llm-ime-be-core` 纯算法与会话引擎）**：实现全部 10 个核心子模块与 `MockInferenceEngine`；在 Linux 利用仓库已提交的 `8105`/`41448`/`en_words.txt`/`word_freq.tsv`/`charset/*.tsv`/`test/replay/cases.tsv` 合成测试词典，原生跑通 `mixed_input_test`、`user_words_test`（T1–T10 逻辑 + 锁序/退避）、`context_test`（含 byte-fallback 边界与 KV 损坏回退）及词典级 `replay_gate`。
 - **Stage 2.3（Axum HTTP 服务与 5 级安全守卫）**：在 Linux 下基于 `BackendCore<MockInferenceEngine>` 跑通 17 路由与完整 `http_api_guard_test` 实套接字回归。
-- **Stage 2.4（`llm-ime-llama` FFI + Windows 纯 `LIM2` 管道服务端、客户端完整性鉴权与进程生命周期）**：接入 `1579b025` 预构建树与两阶段设备管理器（CPU/OpenVINO/CUDA），完成 `SO_EXCLUSIVEADDRUSE`、`S-1-15-2-1` RW + `LW` 命名管道安全描述符、`ImpersonateNamedPipeClient` `ClientTrust` 控制面写保护及纯 `LIM2` 读写分离服务端。
-- **Stage 2.5（全栈真模对账、脚本纯 `LIM2` 迁移、发布矩阵切流与旧兼容层物理删除）**：在 Windows 实机完成 `cancellation_tests.cpp` 全 6 场景的纯 Rust `LIM2` 真模并发移植、真模 `replay_gate`、Suzu 370 题、四设备跨设备一致性、3 个 `.mjs` 管道工具脚本 `LIM2` 迁移、含 `ggml-cuda.dll` 的便携包全流程冒烟及 `build-release-matrix.ps1` 切流后，**物理删除** `legacy-cpp-wire` 与 `legacy-cpp-backend`。
+- **Stage 2.4（`llm-ime-llama` FFI + Windows 纯 `LIM2` 管道服务端、客户端完整性鉴权与进程生命周期）**：接入 `1579b025` 预构建树与两阶段设备管理器（**Option A: `CPU + Vulkan + CUDA`**，免 OpenVINO，NPU 暂不支持），完成 `SO_EXCLUSIVEADDRUSE`、`S-1-15-2-1` RW + `LW` 命名管道安全描述符、`ImpersonateNamedPipeClient` `ClientTrust` 控制面写保护及纯 `LIM2` 读写分离服务端。
+- **Stage 2.5（全栈真模对账、脚本纯 `LIM2` 迁移、发布矩阵切流与旧兼容层物理删除）**：在 Windows 实机完成 `cancellation_tests.cpp` 全 6 场景的纯 Rust `LIM2` 真模并发移植、真模 `replay_gate`、Suzu 370 题、`cpu`/`igpu`/`dgpu` 跨设备一致性、3 个 `.mjs` 管道工具脚本 `LIM2` 迁移、含 `ggml-vulkan.dll` + `ggml-cuda.dll` 的轻量便携包全流程冒烟及 `build-release-matrix.ps1` 切流后，**物理删除** `legacy-cpp-wire` 与 `legacy-cpp-backend`。
 
 ---
 
@@ -631,18 +638,18 @@ pub trait InferenceEngine: Send {
 
 1. **新增独立 Rust 构建与兼容暂存脚本（一期与二期开发期）**：
    - `scripts/build-ime-rs.ps1`：支持 `-Configuration Release|Debug`、`-Architecture x64|x86|ARM64`、`-LegacyCppBackend`（一期联调开启 `--features legacy-cpp-backend`，二期切流移除该开关）、`-GrantAppContainerAcl <FrontendDir>`（为 `CurrentUser` 安装目录 `frontend\` 授予 `S-1-15-2-1:(OI)(CI)(RX)`）、`-SkipTests`。执行 `cargo build` 产出 `LlmIme.dll`，校验 `Test-DiagMarkers`（0 命中）与 `dumpbin /exports`（精确 4 个 `PRIVATE` 导出），并将 `LlmIme.dll` 复制暂存至 `apps/ime/build/Release/LlmIme.dll`（或 `build-$Architecture/$Configuration/LlmIme.dll`），使既有 `apps/ime/scripts/{register,unregister,rollback,sign-ime,package-ime}.ps1` 与 PowerShell 安装回归脚本**零改动直接运行**。
-   - `scripts/build-backend-rs.ps1`（决策 `2B`）：支持 **`-Variant openvino|cuda|all`（默认 `all`）**、**`-BuildSuffix <string>`**（如 `-vs2026`，镜像 `apps/backend-cpp/build.ps1:30-52` 多工具链目录隔离习惯）、`-Configuration Release|Debug`、`-SkipTests`。执行 `cargo build --release -p llm-ime-backend` 产出单二进制 `llm_ime_backend.exe`，校验 `Test-DiagMarkers`（0 命中），并按 `-Variant` 解析 `.tools` 预构建 `llama.cpp` 树（`all` -> `llama-cpp-cuda-openvino<suffix>-build`；`openvino` -> `llama-cpp-openvino<suffix>-build` 或 `llama-cpp-master<suffix>-build`；`cuda` -> `llama-cpp-cuda<suffix>-build`），将 `llm_ime_backend.exe` 与对应 `bin/{llama.dll,ggml.dll,ggml-base.dll,ggml-cpu-*.dll}` 及设备插件 DLL（`all` 同时包含 `ggml-openvino.dll`、`OpenCL.dll`、**`ggml-cuda.dll`**，严格排除 `openvino.dll`/`tbb12.dll`）暂存至变体目录（`apps/backend-cpp/build-all<suffix>/`、`build-openvino<suffix>/`、`build-cuda<suffix>/`），且当默认 `-Variant all`（无自定义后缀）时同步镜像至 `apps/backend-cpp/build/`，供发布矩阵脚本与 `apps/backend-cpp/{start,run}.ps1` 直接消费。
-2. **二期验收完成后的正式切流受控改动清单（决策 `1B` + `2B` + `3A`）**：
-   - **根 `package.json`**：将 `ime:build` 更新为调用 `scripts/build-ime-rs.ps1`，将 `backend:build` 更新为调用 `scripts/build-backend-rs.ps1 -Variant all`。
+   - `scripts/build-backend-rs.ps1`（决策 `2B` + **Option A**）：支持 **`-Variant vulkan-cuda|vulkan|cuda`（默认 `vulkan-cuda`）**、**`-BuildSuffix <string>`**（如 `-vs2026`，镜像 `apps/backend-cpp/build.ps1:30-52` 多工具链目录隔离习惯）、`-Configuration Release|Debug`、`-SkipTests`。执行 `cargo build --release -p llm-ime-backend` 产出单二进制 `llm_ime_backend.exe`，校验 `Test-DiagMarkers`（0 命中），并按 `-Variant` 解析 `.tools` 预构建 `llama.cpp` 树（`vulkan-cuda` -> `llama-cpp-vulkan-cuda<suffix>-build`；`vulkan` -> `llama-cpp-vulkan<suffix>-build`；`cuda` -> `llama-cpp-cuda<suffix>-build`），将 `llm_ime_backend.exe` 与对应 `bin/{llama.dll,ggml.dll,ggml-base.dll,ggml-cpu-*.dll}` 及设备插件 DLL（`vulkan-cuda` 同时包含 **`ggml-vulkan.dll`** 与 **`ggml-cuda.dll`**，严格排除 `openvino.dll`/`tbb12.dll`/`*.pdb`）暂存至变体目录（`apps/backend-cpp/build-<Variant><suffix>/`），且当默认 `-Variant vulkan-cuda`（无自定义后缀）时同步镜像至 `apps/backend-cpp/build/`，供发布矩阵脚本与 `apps/backend-cpp/{start,run}.ps1` 直接消费。配合新增的 `scripts/build-llama-rs.ps1`（`-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_NATIVE=OFF -DGGML_VULKAN=<ON|OFF> -DGGML_CUDA=<ON|OFF> -DGGML_OPENVINO=OFF`）构建。
+2. **二期验收完成后的正式切流受控改动清单（决策 `1B` + `2B` + `3A` + **Option A**）**：
+   - **根 `package.json`**：将 `ime:build` 更新为调用 `scripts/build-ime-rs.ps1`，将 `backend:build` 更新为调用 `scripts/build-backend-rs.ps1 -Variant vulkan-cuda`。
    - **安装包脚本（`apps/packaging/install.ps1` 与 `start-backend-hidden.vbs`）**：
      - 在 `apps/packaging/install.ps1` 的 `CurrentUser` 安装分支中，对 `$frontendTarget`（`%LOCALAPPDATA%\Programs\llm-ime\frontend`）增补授予 `S-1-15-2-1:(OI)(CI)(RX)` ACL（不动 `%LOCALAPPDATA%\llm-ime` 用户数据目录），确保便携包安装后 AppContainer 应用开箱加载 `LlmIme.dll`。
-     - 在 `apps/packaging/start-backend-hidden.vbs:84` 组装进程 `PATH` 时：若存在随包 `backend\cuda` 目录或宿主系统环境变量 `CUDA_PATH`（指向 `%CUDA_PATH%\bin`），自动将其附加至 `PATH`，确保系统装有 CUDA Runtime 时 `ggml-cuda.dll` 开箱解析。
+     - 在 `apps/packaging/start-backend-hidden.vbs:84` 组装进程 `PATH` 时：仅当随包 `backend\openvino` 存在时才将其加入 `PATH`；若存在随包 `backend\cuda` 目录或宿主系统环境变量 `CUDA_PATH`（指向 `%CUDA_PATH%\bin`），自动将其附加至 `PATH`，确保系统装有 CUDA Runtime 时 `ggml-cuda.dll` 开箱解析；当 `backend\openvino` 不存在时跳过 OpenVINO 预编译步骤。
    - **发布矩阵与运行时依赖门禁（`scripts/build-release-matrix.ps1` 与 `scripts/check-backend-runtime-deps.ps1`，逐行核对落点）**：
-     - **`[设计者决策]` 便携包 `ggml-cuda.dll` 内置与 CUDA Runtime DLL 分发策略**：正式便携发布包（`mnn`/`cpm5`/`dual`）**默认随包内置 `ggml-cuda.dll`**，但**默认不随包捆绑 ~700 MB 的 CUDA Toolkit 运行时三件套（`cudart64_*.dll`、`cublas64_*.dll`、`cublasLt64_*.dll`）**，改为依赖宿主系统 `PATH` / `CUDA_PATH\bin` 提供的 CUDA Runtime（同时为 `build-release-matrix.ps1` 提供可选 `-BundleCudaRuntime` 开关：显式开启时调用 `scripts/cuda-env.ps1` 从 `$CudaRoot\bin` 将上述三件套拷入 `$fullRoot/backend/cuda/`）。该决策避免纯核显轻薄本安装包暴涨数百 MB，同时让具备 CUDA 环境的独显机器免重编直开 `dgpu`，无 CUDA 环境机器在 `ggml_backend_load_all()` 动态探测时安全静默跳过。
-     - `scripts/build-release-matrix.ps1` 四处精确改造：① 第 `176` 行 `git diff` 守卫路径更新为 `Cargo.toml Cargo.lock .cargo crates apps/ime-rs apps/backend-rs scripts apps/packaging apps/server apps/web`；② 第 `193-197` 行预检改为校验 `llama-cpp-cuda-openvino-build/bin` 下 `llama.dll`、`ggml-openvino.dll`、**`ggml-cuda.dll`** 齐全（第 `443-445` 行原有的 `Get-ChildItem $backendBuild -Filter "*.dll"` 已自动将 `ggml-cuda.dll` 拷入 `$fullRoot/backend/`，移除第 `441` 行旧注释 `no ggml-cuda`）；③ 第 `227-295` 行编译段改为调用 `scripts/build-ime-rs.ps1 -SkipTests` 与 `scripts/build-backend-rs.ps1 -Variant all -SkipTests`；④ 第 `309-382` 行测试段**彻底移除 C++ `ime ctest`、`LlmImeTextServiceTests.exe`、`run-existing-tests.ps1`（`ime_test_client.exe` 等）与 `$backendBuild/ime_*_test.exe`**，全量切换为纯 Rust `cargo test --release --workspace` + 真模/真进程专项门禁套件（含 **100% 移植 `apps/ime/tests/cancellation_tests.cpp` 全部 6 个 `LIM2` 管道+并发 HTTP 竞态与解码早停场景**、70.8 万词 `user_words` T1–T10 含 T8 `<30ms`、真模 `replay_gate`、`chat_template`、`context` 25% 留存、`installer_user_scope.ps1` 19 节用例及双二进制 `Test-DiagMarkers` 扫描）。
-     - `scripts/check-backend-runtime-deps.ps1` 精确核对与增补：经核对该脚本第 `23` 与 `53-70` 行，`$ggmlDlls` 通配 `ggml*.dll` 会自动对 `ggml-cuda.dll` 执行 `dumpbin /dependents`，且 `$CrtPattern` 仅匹配 VC++ CRT DLL（均由 `$vcCrtDlls` 暂存），因此默认不捆绑 `cudart64`/`cublas64` 时**现有 CRT 检查天然通过、零误报**；二期切流时增补：① 强制断言 `backend/ggml-cuda.dll` 与 `backend/ggml-openvino.dll` 均存在（防止误打单后端残缺包）；② 新增可选 `-RequireCudaRuntime` 参数（配合 `-BundleCudaRuntime` 时校验 `backend/cuda/` 下 `cudart64_*.dll`、`cublas64_*.dll`、`cublasLt64_*.dll` 齐全，默认模式下打印 `ggml-cuda.dll: system CUDA runtime mode` 明确审计记录）。
+     - **`[设计者决策]` 便携包 `ggml-vulkan.dll` + `ggml-cuda.dll` 内置与 CUDA Runtime DLL 分发策略**：正式便携发布包（`mnn`/`cpm5`/`dual`）**默认随包内置 `ggml-vulkan.dll` 与 `ggml-cuda.dll`**，不再捆绑约 250 MB 的 `backend/openvino/` 与 `OpenCL.dll`，且默认不随包捆绑 ~700 MB 的 CUDA Toolkit 运行时三件套（`cudart64_*.dll`、`cublas64_*.dll`、`cublasLt64_*.dll`），改为依赖宿主系统 `PATH` / `CUDA_PATH\bin` 提供的 CUDA Runtime（同时为 `build-release-matrix.ps1` 提供可选 `-BundleCudaRuntime` 开关：显式开启时调用 `scripts/cuda-env.ps1` 从 `$CudaRoot\bin` 将上述三件套拷入 `$fullRoot/backend/cuda/`）。
+     - `scripts/build-release-matrix.ps1` 四处精确改造：① 第 `176` 行 `git diff` 守卫路径更新为 `Cargo.toml Cargo.lock .cargo crates apps/ime-rs apps/backend-rs scripts apps/packaging apps/server apps/web`；② 第 `189-197` 行移除强制 OpenVINO 运行时检查，改为校验 `llama-cpp-vulkan-cuda-build/bin` 下 `llama.dll`、`ggml-vulkan.dll`、**`ggml-cuda.dll`** 与 `ggml-cpu-*.dll` 齐全；③ 第 `227-295` 行编译段改为调用 `scripts/build-ime-rs.ps1 -SkipTests` 与 `scripts/build-backend-rs.ps1 -Variant vulkan-cuda -SkipTests`；④ 第 `309-382` 行测试段**彻底移除 C++ `ime ctest`、`LlmImeTextServiceTests.exe`、`run-existing-tests.ps1` 与 `$backendBuild/ime_*_test.exe`**，全量切换为纯 Rust `cargo test --release --workspace` + 真模/真进程专项门禁套件（含 **100% 移植 `apps/ime/tests/cancellation_tests.cpp` 全部 6 个 `LIM2` 管道+并发 HTTP 竞态与解码早停场景**、70.8 万词 `user_words` T1–T10 含 T8 `<30ms`、真模 `replay_gate`、`chat_template`、`context` 25% 留存、`installer_user_scope.ps1` 19 节用例及双二进制 `Test-DiagMarkers` 扫描）。
+     - `scripts/check-backend-runtime-deps.ps1` 精确核对与增补：① 强制断言 `backend/ggml-vulkan.dll` 与 `backend/ggml-cuda.dll` 均存在，且**不存在** `openvino.dll` 或 `tbb12.dll`；② 新增可选 `-RequireCudaRuntime` 参数（配合 `-BundleCudaRuntime` 时校验 `backend/cuda/` 下 `cudart64_*.dll`、`cublas64_*.dll`、`cublasLt64_*.dll` 齐全，默认模式下打印 `ggml-cuda.dll: system CUDA runtime mode` 明确审计记录）。
    - **Node 管道工具脚本与开发包打包清单迁移至纯 `LIM2`（决策 `3A`）**：
-     - **`[设计者决策]` Node 工具脚本 `LIM2` 客户端实现方案**：新增零第三方 npm 依赖的共享纯 Node ESM 模块 **`scripts/lib/lim2-client.mjs`**（~100 行，基于 `node:net` 持久双工连接实现 `[b"LIM2", u32 LE]` 帧封装与 ULEB128 `postcard` v1 编解码，并由 `cargo test -p llm-ime-proto` 导出黄金字节向量交叉校验），将 `scripts/energy-hwinfo/pipe-workload.mjs`、`scripts/test-pipe-protocol.mjs`、`scripts/test-pipe.mjs` 全部迁移至该模块。相较于每轮派生外部 CLI 子进程，纯 Node `net.Socket` 持久连接可保证 `pipe-workload.mjs` 在 12 秒 HWiNFO 硬件能耗采样与 P50/P95 延迟测量中零进程派生噪声，与旧脚本自包含二进制编解码风格一脉相承。
+     - **`[设计者决策]` Node 工具脚本 `LIM2` 客户端实现方案**：新增零第三方 npm 依赖的共享纯 Node ESM 模块 **`scripts/lib/lim2-client.mjs`**（~100 行，基于 `node:net` 持久双工连接实现 `[b"LIM2", u32 LE]` 帧封装与 ULEB128 `postcard` v1 编解码，并由 `cargo test -p llm-ime-proto` 导出黄金字节向量交叉校验），将 `scripts/energy-hwinfo/pipe-workload.mjs`、`scripts/test-pipe-protocol.mjs`、`scripts/test-pipe.mjs` 全部迁移至该模块。
      - 同步更新 `apps/packaging/build-lunar-lake-dev.ps1`：第 `24-28` 行 `$sourcePaths` 补入 `Cargo.toml`、`Cargo.lock`、`.cargo`、`crates`、`apps/ime-rs`、`apps/backend-rs`，第 `55-66` 行必备脚本校验补入 `lib/lim2-client.mjs`。
 
 ### 9.2 GitHub Actions 双平台 CI 工作流
@@ -652,6 +659,7 @@ pub trait InferenceEngine: Send {
 1. **`linux-fast-verify`（`ubuntu-latest`，`< 90s`）**：
    - `cargo test --workspace`（覆盖 `llm-ime-proto`、`llm-ime-fe-core`、`llm-ime-be-core` 全量单测、`postcard` 黄金字节向量校验与 `proptest`）；
    - 一期过渡期内额外运行 `cargo test -p llm-ime-proto --features legacy-cpp-wire`（二期 Stage 2.5 删除兼容层后一并移除该步）；
+   - `cargo test -p llm-ime-llama --no-default-features`（ABI 布局与 Option A 设备选择器纯逻辑测试）；
    - `cargo test -p llm-ime-backend --no-default-features`（实套接字跑通 Axum 17 路由与 5 级安全守卫）；
    - `rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc` 后对 `llm-ime-win` 与 `llm-ime-dll` 执行全三架构 `cargo clippy --target <triple> -- -D warnings`（注：`apps/ime-rs/build.rs` 在检测到宿主机非 Windows 且无 `llvm-rc` 时自动跳过 `.rc` 编译，确保跨目标检查顺畅）。
 2. **`windows-msvc-gate`（`windows-latest`）**：
@@ -667,8 +675,8 @@ pub trait InferenceEngine: Send {
 | **一期（前端）** | `ime-win` TSF / D2D / UIA / 管道 / 安装脚本 | `smoke` + `composition` + `text_service`（28 场景）+ `candidate_window` + `compatibility` + `stability`（1000 轮无句柄/内存持续增长）+ 3 套 PS1 安装升级回归 + Win11 AppContainer 宿主实测输入全绿 |
 | **二期（后端）** | `test/replay` 回放门禁 + 纯 Rust `LIM2` 6 场景取消回归 | **词典级**：`acc1 == 17/17`、`hit5 == 17/17`、`redline_fires == 0/11`；**真模级**：`acc1 >= 16/17`、`hit5 == 17/17`、`redline_fires == 0/11`；`cancellation_tests` 全 6 个真模管道+HTTP 竞态场景与 `LowOrAppContainer` 管道鉴权测试全绿 |
 | **二期（后端）** | `user_words_test`（T1–T10）与性能预算 | T1–T10 全绿；**T8 满配持久化+加载 P95 `< 30ms`**；70.8 万静态词惰性集合冷构建 `< 300ms` 且增量 RSS `< 64 MB`；满词库单键延迟增量 `<= 0.5ms` |
-| **二期（后端）** | 宏观质量、跨设备与端到端延迟 | `suzu-long-ime-eval.mjs`（370 题简拼/全拼 Top-1/Top-3 与 C++ 基线持平）；`cross-device-candidates.mjs`（`cpu <-> igpu <-> dgpu` 77/77 Top-12 一致，`npu >= 76/77` Top-1）；3 个 `.mjs` 脚本在纯 `LIM2` 下运行通过；ctx 4096 下按键响应 **P95 `<= 100ms`** |
-| **全栈发版** | `check-backend-runtime-deps.ps1` + `Test-DiagMarkers` + `verify-full-package.ps1` | `ggml-openvino.dll` 与 `ggml-cuda.dll` 齐备、CRT 与 AVX2 基线 ISA 检查通过；双二进制 10 条禁用标记 0 命中；`CurrentUser` `frontend\` `S-1-15-2-1` ACL 生效；含空格路径安装启动、`/api/models` 切模重启、`llama_model_loader:` 日志核验与 `quit-for-update` 优雅退出全绿 |
+| **二期（后端）** | 宏观质量、跨设备与端到端延迟 | `suzu-long-ime-eval.mjs`（370 题简拼/全拼 Top-1/Top-3 与 C++ 基线持平）；`cross-device-candidates.mjs`（`cpu <-> igpu <-> dgpu` 77/77 Top-12 一致；NPU 暂不支持，`available: false`）；3 个 `.mjs` 脚本在纯 `LIM2` 下运行通过；ctx 4096 下按键响应 **P95 `<= 100ms`** |
+| **全栈发版** | `check-backend-runtime-deps.ps1` + `Test-DiagMarkers` + `verify-full-package.ps1` | `ggml-vulkan.dll` 与 `ggml-cuda.dll` 齐备（零 `openvino.dll`/`tbb12.dll`）、CRT 与 AVX2 基线 ISA 检查通过；双二进制 10 条禁用标记 0 命中；`CurrentUser` `frontend\` `S-1-15-2-1` ACL 生效；含空格路径安装启动、`/api/models` 切模重启、`llama_model_loader:` 日志核验与 `quit-for-update` 优雅退出全绿 |
 
 ---
 
@@ -677,9 +685,9 @@ pub trait InferenceEngine: Send {
 为兼顾契约严密性与编码推进效率，明确划分**已锁定契约**与**实现者自主裁量区**：
 
 1. **本文档已锁定、实现阶段不得擅自变更的边界**：
-   - §3 的全部 6 个 GUID、4 个 `PRIVATE` 导出、`version.rc` 资源 ID/描述/4 段版本号、`+crt-static`、10 条禁用字符串零命中、`llama_model_loader:` 日志保留与 `openvino.dll`/`tbb12.dll` 目录隔离；
+   - §3 的全部 6 个 GUID、4 个 `PRIVATE` 导出、`version.rc` 资源 ID/描述/4 段版本号、`+crt-static`、10 条禁用字符串零命中、`llama_model_loader:` 日志保留；
    - §5 与 §7.3.2 的 7-Crate 拓扑、`#![forbid(unsafe_code)]` 范围、`windows = "0.101"` + `Agile = false` + `StaCell<T>`、纯 `LIM2` 帧头与消息语义（二期物理删除全部 `LIM1`/行 JSON 兼容代码）、全双工命名管道「永不中途取消 `ReadFile` + 后端 `watch` 合并推送」并发不变量、默认 `LIM2` 管道安全描述符（`TokenUser`/`SYSTEM` `GENERIC_ALL` + `S-1-15-2-1` `FILE_GENERIC_READ | FILE_GENERIC_WRITE` + `S:(ML;;NW;;;LW)`，禁 `WD`）、`ImpersonateNamedPipeClient` `ClientTrust` 拦截 `LowOrAppContainer` 的 `PatchSettings`/`ResetSession`（放行 `Commit` 与学词链）、以及 `CurrentUser` `frontend\` 目录 `S-1-15-2-1:(OI)(CI)(RX)` ACL；
-   - §6–§9 的状态机世代号推进规则、`400ms` 候选刷新等待先取 `seq` 再 `drain`、微借用重入纪律、全部 17 条 HTTP 路由 JSON 字段与 5 级安全守卫、异步词库 `persist_write_mu -> core_mu` 锁序、两阶段设备初始化、便携发布包默认携带 `ggml-cuda.dll` + `build-backend-rs.ps1 -Variant/-BuildSuffix`、以及用户已批准的 7 项缺陷修复行为。
+   - §6–§9 的状态机世代号推进规则、`400ms` 候选刷新等待先取 `seq` 再 `drain`、微借用重入纪律、全部 17 条 HTTP 路由 JSON 字段与 5 级安全守卫、异步词库 `persist_write_mu -> core_mu` 锁序、两阶段设备初始化（**Option A: `CPU + Vulkan + CUDA`，免捆绑 OpenVINO，NPU 暂不支持**）、便携发布包默认携带 `ggml-vulkan.dll` + `ggml-cuda.dll` + `build-llama-rs.ps1` + `build-backend-rs.ps1 -Variant/-BuildSuffix`、以及用户已批准的 7 项缺陷修复行为。
 2. **授权实现工程师在制定实施计划与编码时自主决定的细节**：
    - **Crate 内部私有模块文件拆分**：例如 `llm-ime-fe-core`、`llm-ime-win`、`llm-ime-be-core` 内部子目录与私有 helper 文件的具体命名与拆分粒度；
    - **内部错误类型与辅助宏实现**：`thiserror` 枚举变体命名、`com_try!` / `wndproc_try!` panic 捕获宏的具体展开写法、以及满足脱敏过滤规则与体积限制前提下的内部诊断辅助结构；
