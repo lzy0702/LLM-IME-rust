@@ -1,11 +1,10 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, DestroyWindow};
 
+use crate::tsf::text_service::WM_CANDIDATE_LAYOUT;
 use crate::wndproc_try;
 
-/// Placeholder hidden message-window creation hook for Stage 1C-2.
-/// Full `LlmImeCandidateWindow` registration and `WM_BACKEND_RESULT` /
-/// `WM_CANDIDATE_LAYOUT` dispatch are wired in Task 11.
+/// Placeholder hidden message-window creation hook for Stage 1C-2/1D.
 pub(crate) fn create_message_window() -> Option<HWND> {
     None
 }
@@ -27,6 +26,11 @@ pub(crate) unsafe extern "system" fn message_wnd_proc(
 ) -> LRESULT {
     wndproc_try!(
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        {
+            if msg == WM_CANDIDATE_LAYOUT {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     )
 }

@@ -6,6 +6,7 @@ pub mod ffi_guard;
 pub mod ipc;
 pub mod sta_cell;
 pub mod tsf;
+pub mod ui;
 
 pub use com::class_factory::{dll_can_unload_now, dll_get_class_object, ClassFactory};
 pub use com::registration::{dll_register_server, dll_unregister_server};
@@ -21,3 +22,4 @@ pub use tsf::guids::{
     GUID_IME_MODE_PRESERVED_KEY, GUID_PROFILE, GUID_TEXT_SERVICE_CLSID, LANGID_ZH_CN,
     PROFILE_DISPLAY_NAME_RESOURCE_ID, PROFILE_ICON_INDEX, PROFILE_TIP, TEXT_SERVICE_DESCRIPTION,
 };
+pub use ui::{resolve_caret_rect, CandidateWindow, CaretEditSession};

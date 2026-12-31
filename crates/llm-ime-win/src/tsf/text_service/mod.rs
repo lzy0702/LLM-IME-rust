@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use llm_ime_fe_core::{
     FrontendSettings, InputStateMachine, KeyAction, KeyDecision, KeyModifiers, LanguageBarState,
-    query_advanced_special_candidates,
+    RectI, query_advanced_special_candidates,
 };
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::TextServices::{
@@ -29,6 +29,7 @@ use crate::dll_state::ModuleRefGuard;
 use crate::ipc::{BackendWorker, WorkerEvent};
 use crate::sta_cell::StaCell;
 use crate::tsf::composition::CompositionController;
+use crate::ui::caret_position::resolve_caret_rect;
 
 /// Async layout-reposition message posted from `ITfTextLayoutSink::OnLayoutChange`
 /// and handled on the STA message window.
@@ -62,6 +63,7 @@ pub(crate) struct UiState {
     pub pending_layout_update: bool,
     #[allow(dead_code)]
     pub candidate_hwnd: Option<HWND>,
+    pub last_caret_rect: Option<RectI>,
 }
 
 #[derive(Default)]
@@ -466,6 +468,31 @@ impl TextService {
         if let Some(ctrl) = controller {
             ctrl.set_sink(None);
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reposition_candidate_window(&self) -> Option<RectI> {
+        let ctx = self
+            .tsf
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().focused_context.clone())?;
+        let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+        let (last_caret, cand_hwnd) = self
+            .ui
+            .get()
+            .ok()
+            .map(|c| {
+                let mut ui = c.borrow_mut();
+                ui.pending_layout_update = false;
+                (ui.last_caret_rect, ui.candidate_hwnd.unwrap_or_default())
+            })
+            .unwrap_or((None, HWND::default()));
+        let (caret, _host) = resolve_caret_rect(&ctx, cid, last_caret, cand_hwnd);
+        if let Ok(ui_cell) = self.ui.get() {
+            ui_cell.borrow_mut().last_caret_rect = Some(caret);
+        }
+        Some(caret)
     }
 }
 
