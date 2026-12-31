@@ -1,0 +1,23 @@
+[package]
+name = "llm-ime-dll"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "LlmIme"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+legacy-cpp-backend = ["llm-ime-win/legacy-cpp-backend"]
+
+[dependencies]
+llm-ime-win = { path = "../../crates/llm-ime-win" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.101"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+] }

@@ -1,0 +1,28 @@
+[package]
+name = "llm-ime-win"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+legacy-cpp-backend = [
+    "llm-ime-proto/legacy-cpp-wire",
+    "windows/Win32_Networking_WinHttp",
+]
+
+[dependencies]
+llm-ime-fe-core = { path = "../llm-ime-fe-core" }
+llm-ime-proto = { path = "../llm-ime-proto" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.101"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_TextServices",
+] }
