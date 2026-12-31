@@ -47,10 +47,6 @@ pub(crate) fn current_modifiers_for_vk(vk: u32) -> KeyModifiers {
     }
 }
 
-pub(crate) fn current_modifiers() -> KeyModifiers {
-    current_modifiers_for_vk(0)
-}
-
 fn is_shift_vk(vk: u32) -> bool {
     let v = vk as u16;
     v == VK_SHIFT.0 || v == VK_LSHIFT.0 || v == VK_RSHIFT.0
@@ -182,39 +178,34 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             };
 
             if is_loading && !is_offline && is_composing && is_selection_trigger_key(vk) {
-                let worker_opt = self.worker.get()?.borrow().as_ref().is_some();
-                if worker_opt {
+                let worker_taken = self
+                    .worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(worker) = worker_taken {
                     let mut input_local = self.input.get()?.borrow().clone();
-                    let worker_cell = self.worker.get()?;
+                    let mut latest_settings: Option<llm_ime_fe_core::FrontendSettings> = None;
                     let _ready = wait_for_candidate_refresh(
                         &mut input_local,
                         |inp| {
-                            let events = worker_cell
-                                .borrow()
-                                .as_ref()
-                                .map(|w| w.drain_events())
-                                .unwrap_or_default();
+                            let events = worker.drain_events();
                             for ev in events {
+                                if let crate::ipc::WorkerEvent::SettingsUpdated(ref s) = ev {
+                                    latest_settings = Some(s.clone());
+                                }
                                 TextService::apply_event_to_input(inp, &ev);
                             }
                         },
-                        || {
-                            worker_cell
-                                .borrow()
-                                .as_ref()
-                                .map(|w| w.snapshot_seq())
-                                .unwrap_or(0)
-                        },
-                        |seen, timeout| {
-                            worker_cell
-                                .borrow()
-                                .as_ref()
-                                .map(|w| w.wait_since(seen, timeout) != seen)
-                                .unwrap_or(false)
-                        },
+                        || worker.snapshot_seq(),
+                        |seen, timeout| worker.wait_since(seen, timeout) != seen,
                         CANDIDATE_REFRESH_WAIT,
                     );
+                    *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
                     *self.input.get()?.borrow_mut() = input_local;
+                    if let Some(s) = latest_settings {
+                        self.ui.get()?.borrow_mut().settings = s;
+                    }
                 }
 
                 let still_loading = {
@@ -227,6 +218,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         generation: gen_id,
                         vk,
                         lparam: lparam.0,
+                        modifiers: mods,
                     });
                     return Ok(true.into());
                 }

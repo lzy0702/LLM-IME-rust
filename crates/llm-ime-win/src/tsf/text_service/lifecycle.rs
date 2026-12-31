@@ -43,7 +43,7 @@ pub(crate) fn activate_ex(
 
     // Start background full-duplex IPC worker (joined automatically before `_module_ref` drops).
     let worker = BackendWorker::start(DEFAULT_LIM2_PIPE_NAME, msg_hwnd);
-    *service.worker.get()?.borrow_mut() = Some(worker);
+    *service.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
 
     // Advise ThreadMgrEventSink & ThreadFocusSink.
     if let Ok(source) = thread_mgr.cast::<ITfSource>() {
@@ -124,7 +124,11 @@ pub(crate) fn deactivate(this: &TextService_Impl) -> Result<()> {
     service.unbind_composition_sink();
 
     // Synchronously stop & join worker thread before releasing handles.
-    let mut worker_opt = service.worker.get()?.borrow_mut().take();
+    let mut worker_opt = service
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     if let Some(w) = worker_opt.as_mut() {
         w.stop();
     }

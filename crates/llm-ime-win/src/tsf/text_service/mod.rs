@@ -7,12 +7,12 @@ pub mod lifecycle;
 pub mod msg_window;
 
 use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
 
 use llm_ime_fe_core::{
-    FrontendSettings, InputStateMachine, KeyAction, KeyDecision, LanguageBarState,
+    FrontendSettings, InputStateMachine, KeyAction, KeyDecision, KeyModifiers, LanguageBarState,
     query_advanced_special_candidates,
 };
-use llm_ime_proto::PunctStyle;
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::TextServices::{
     ITfCompartmentEventSink, ITfCompositionSink, ITfContext, ITfDisplayAttributeProvider,
@@ -36,11 +36,12 @@ pub const WM_CANDIDATE_LAYOUT: u32 = WM_APP + 42;
 
 pub(crate) const TF_INVALID_COOKIE: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSelect {
     pub generation: u64,
     pub vk: u32,
     pub lparam: isize,
+    pub modifiers: KeyModifiers,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,9 +126,10 @@ pub struct TextService {
     pub(crate) ui: StaCell<RefCell<UiState>>,
     pub(crate) tsf: StaCell<RefCell<TsfHandles>>,
 
-    // `worker` MUST be declared before `_module_ref` so its `Drop` joins the
-    // worker thread before `G_MODULE_REFS` drops to zero.
-    pub(crate) worker: StaCell<RefCell<Option<BackendWorker>>>,
+    // `worker` MUST be declared before `_module_ref` and outside `StaCell` so its
+    // `Drop` ALWAYS joins the worker thread even if final `Release()` runs on a
+    // non-owner thread without prior `Deactivate()`, before `G_MODULE_REFS` drops to zero.
+    pub(crate) worker: Mutex<Option<BackendWorker>>,
     _module_ref: ModuleRefGuard,
 }
 
@@ -158,7 +160,7 @@ impl TextService {
             composition: StaCell::new(RefCell::new(CompositionController::new(None))),
             ui: StaCell::new(RefCell::new(ui)),
             tsf: StaCell::new(RefCell::new(TsfHandles::default())),
-            worker: StaCell::new(RefCell::new(None)),
+            worker: Mutex::new(None),
             _module_ref: ModuleRefGuard::new(),
         }
     }
@@ -185,7 +187,10 @@ impl TextService {
     }
 
     pub fn pending_select_for_test(&self) -> Option<PendingSelect> {
-        self.ui.get().ok().and_then(|c| c.borrow().pending_select)
+        self.ui
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().pending_select.clone())
     }
 
     pub fn apply_worker_event_for_test(
@@ -246,6 +251,7 @@ impl TextService {
                     let mut ui = ui_cell.borrow_mut();
                     if ui
                         .pending_select
+                        .as_ref()
                         .map(|p| p.generation == *generation)
                         .unwrap_or(false)
                     {
@@ -262,6 +268,7 @@ impl TextService {
                     let mut ui = ui_cell.borrow_mut();
                     if ui
                         .pending_select
+                        .as_ref()
                         .map(|p| p.generation == *generation)
                         .unwrap_or(false)
                     {
@@ -289,11 +296,8 @@ impl TextService {
     #[allow(dead_code)]
     pub(crate) fn drain_worker_events(&self) {
         let events = {
-            let Ok(worker_cell) = self.worker.get() else {
-                return;
-            };
-            let borrow = worker_cell.borrow();
-            match borrow.as_ref() {
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
                 Some(w) => w.drain_events(),
                 None => return,
             }
@@ -324,8 +328,7 @@ impl TextService {
             };
             let input = input_cell.borrow();
             let key = key_sink::vk_to_virtual_key(pending.vk);
-            let mods = key_sink::current_modifiers();
-            let d = input.preview_key(key, &mods);
+            let d = input.preview_key(key, &pending.modifiers);
             drop(input);
             d
         };
@@ -387,11 +390,10 @@ impl TextService {
                             None,
                         );
                     }
-                    if let Ok(wcell) = self.worker.get() {
-                        if let Some(w) = wcell.borrow().as_ref() {
-                            let learn = !decision.learning_text.is_empty();
-                            w.commit(&decision.commit_text, false, true, learn);
-                        }
+                    let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(w) = guard.as_ref() {
+                        let learn = !decision.learning_text.is_empty();
+                        w.commit(&decision.commit_text, false, true, learn);
                     }
                 }
             }
@@ -412,14 +414,12 @@ impl TextService {
         }
 
         if should_query {
-            if let Ok(wcell) = self.worker.get() {
-                if let Some(w) = wcell.borrow().as_ref() {
-                    w.request_candidates(generation, raw_keys, limit);
-                }
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_ref() {
+                w.request_candidates(generation, raw_keys, limit);
             }
         }
 
-        let _ = PunctStyle::Full;
         Ok(true)
     }
 

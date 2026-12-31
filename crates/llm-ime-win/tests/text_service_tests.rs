@@ -3,7 +3,7 @@
 #[path = "common/mock_tsf.rs"]
 mod mock_tsf;
 
-use llm_ime_fe_core::{Candidate, FrontendSettings, PunctStyle};
+use llm_ime_fe_core::{Candidate, FrontendSettings, KeyModifiers, PunctStyle};
 use llm_ime_win::com::class_factory::dll_can_unload_now;
 use llm_ime_win::ipc::WorkerEvent;
 use llm_ime_win::tsf::guids::{
@@ -141,6 +141,23 @@ fn text_service_final_release_joins_workers_before_dll_can_unload() {
     } else {
         assert_eq!(llm_ime_win::module_ref_count(), before);
     }
+
+    // Exercise final Release() WITHOUT prior Deactivate(): `worker: Mutex<Option<BackendWorker>>`
+    // is outside `StaCell`, so Drop always stops and joins the worker thread even off-thread.
+    let before_no_deact = llm_ime_win::module_ref_count();
+    {
+        let service = TextService::new();
+        let tip: ITfTextInputProcessorEx = service.into();
+        let host = MockTsfHost::new();
+        let _ = unsafe { tip.ActivateEx(&host.thread_mgr, 43, 0) };
+        assert!(llm_ime_win::module_ref_count() > before_no_deact);
+        drop(tip);
+    }
+    if before_no_deact == 0 {
+        assert_eq!(dll_can_unload_now(), S_OK);
+    } else {
+        assert_eq!(llm_ime_win::module_ref_count(), before_no_deact);
+    }
 }
 
 #[test]
@@ -259,6 +276,7 @@ fn settings_update_does_not_clobber_pending_select() {
         generation: gen_id,
         vk: VK_SPACE.0 as u32,
         lparam: 0,
+        modifiers: KeyModifiers::default(),
     });
 
     // Unrelated settings update must NOT clear pending_select.
