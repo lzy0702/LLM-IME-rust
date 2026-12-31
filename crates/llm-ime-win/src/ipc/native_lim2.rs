@@ -520,9 +520,7 @@ fn flush_queued_commands(
             } => {
                 // If an older generation is still in flight, send in-band CancelGeneration
                 // over the independent write channel WITHOUT touching OverlappedReadOp.
-                if let Some(prev_gen) = *active_candidate_gen
-                    && prev_gen < generation
-                {
+                if let Some(prev_gen) = active_candidate_gen.filter(|&p| p < generation) {
                     let cancel_id = *next_req_id;
                     *next_req_id += 1;
                     let cancel_frame = ClientFrame {

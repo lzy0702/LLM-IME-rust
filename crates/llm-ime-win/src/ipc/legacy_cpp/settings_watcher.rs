@@ -91,7 +91,8 @@ fn watch_loop(
     };
 
     let mut ov = Box::pin(OVERLAPPED::default());
-    let mut buf: Pin<Box<[u8]>> = Pin::from(vec![0u8; WATCH_BUF_LEN].into_boxed_slice());
+    let mut buf: Pin<Box<[u32]>> =
+        Pin::from(vec![0u32; WATCH_BUF_LEN / std::mem::size_of::<u32>()].into_boxed_slice());
     let target_w = HSTRING::from(TARGET_FILENAME);
 
     while !shutdown.load(Ordering::Acquire) {
@@ -101,11 +102,12 @@ fn watch_loop(
         ov.hEvent = io_event.raw();
 
         let ov_ptr: *mut OVERLAPPED = &mut *ov;
+        let byte_len = std::mem::size_of_val(&*buf) as u32;
         let res = unsafe {
             ReadDirectoryChangesW(
                 dir.raw(),
                 buf.as_mut_ptr() as *mut c_void,
-                buf.len() as u32,
+                byte_len,
                 false,
                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
                 None,
@@ -147,35 +149,56 @@ fn watch_loop(
             Err(_) => break,
         };
 
-        if matches_settings_json(&buf[..bytes], &target_w) {
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes.min(byte_len as usize))
+        };
+        if matches_settings_json(byte_slice, &target_w) {
             on_change();
         }
     }
 }
 
 fn matches_settings_json(buf: &[u8], target: &[u16]) -> bool {
+    let filename_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+    let align = std::mem::align_of::<FILE_NOTIFY_INFORMATION>();
     let mut offset = 0usize;
-    while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= buf.len() {
-        let info_ptr = unsafe { buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION };
-        let info = unsafe { &*info_ptr };
-        let name_len_units = (info.FileNameLength as usize) / 2;
-        let name_byte_start = offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() - 2;
-        let name_byte_end = name_byte_start.saturating_add(name_len_units * 2);
+    while offset.saturating_add(filename_offset) <= buf.len() {
+        let entry_ptr = unsafe { buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION };
+        let (next_entry_offset, file_name_length) = if (entry_ptr as usize).is_multiple_of(align)
+            && offset.saturating_add(std::mem::size_of::<FILE_NOTIFY_INFORMATION>()) <= buf.len()
+        {
+            let info = unsafe { std::ptr::read_unaligned(entry_ptr) };
+            (info.NextEntryOffset, info.FileNameLength)
+        } else {
+            let next_off =
+                u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap_or([0; 4]));
+            let name_len =
+                u32::from_ne_bytes(buf[offset + 8..offset + 12].try_into().unwrap_or([0; 4]));
+            (next_off, name_len)
+        };
+
+        let name_len_units = (file_name_length as usize) / 2;
+        let name_byte_start = offset.saturating_add(filename_offset);
+        let name_byte_end = name_byte_start.saturating_add(name_len_units.saturating_mul(2));
         if name_byte_end <= buf.len() {
-            let name_slice = unsafe {
-                std::slice::from_raw_parts(
-                    buf.as_ptr().add(name_byte_start) as *const u16,
-                    name_len_units,
-                )
-            };
-            if unsafe { CompareStringOrdinal(name_slice, target, true) } == CSTR_EQUAL {
+            let name_units: Vec<u16> = buf[name_byte_start..name_byte_end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes(*c))
+                .collect();
+            if unsafe { CompareStringOrdinal(&name_units, target, true) } == CSTR_EQUAL {
                 return true;
             }
         }
-        if info.NextEntryOffset == 0 {
+        if next_entry_offset == 0 {
             break;
         }
-        offset = offset.saturating_add(info.NextEntryOffset as usize);
+        let next = offset.saturating_add(next_entry_offset as usize);
+        if next <= offset {
+            break;
+        }
+        offset = next;
     }
     false
 }
