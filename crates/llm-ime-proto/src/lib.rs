@@ -2,6 +2,8 @@
 
 pub mod discovery;
 pub mod env_file;
+#[cfg(feature = "legacy-cpp-wire")]
+pub mod legacy;
 pub mod lim2;
 pub mod settings;
 pub mod utf16;
@@ -39,4 +41,6 @@ pub enum ProtoError {
     FrameTooLarge,
     #[error("postcard error: {0}")]
     Postcard(String),
+    #[error("legacy wire error: {0}")]
+    LegacyWire(String),
 }
