@@ -2,7 +2,7 @@ pub mod security;
 pub mod server;
 
 pub use security::ClientTrust;
-pub use server::{serve_lim2_connection, SessionCancelMap};
+pub use server::{serve_lim2_connection, serve_lim2_connection_with_trust_fn, SessionCancelMap};
 
 #[cfg(windows)]
 pub use security::{

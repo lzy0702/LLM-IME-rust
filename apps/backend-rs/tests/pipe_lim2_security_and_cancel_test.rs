@@ -648,6 +648,108 @@ async fn lim2_pipe_acl_has_no_wd_enforces_low_il_permission_denied_coalesces_wat
     }
 }
 
+#[tokio::test]
+async fn deferred_trust_fn_runs_only_after_first_read_and_applies_to_first_message() {
+    use llm_ime_backend::pipe::serve_lim2_connection_with_trust_fn;
+
+    let dir = temp_test_dir("deferred_trust");
+    let _cleanup = DirCleanup(dir.clone());
+    let (core, hub) = build_test_core(&dir, build_test_engine());
+    let cancel_map = Arc::new(SessionCancelMap::new());
+
+    // Case 1: MediumOrHigher resolved after first read allows first-message PatchSettings
+    let called_med = Arc::new(AtomicBool::new(false));
+    let called_med_c = Arc::clone(&called_med);
+    let (med_client, med_server) = tokio::io::duplex(16 * 1024);
+    let (med_sr, med_sw) = tokio::io::split(med_server);
+    let (mut med_cr, mut med_cw) = tokio::io::split(med_client);
+    let med_task = tokio::spawn(serve_lim2_connection_with_trust_fn(
+        med_sr,
+        med_sw,
+        move || {
+            called_med_c.store(true, Ordering::Release);
+            ClientTrust::MediumOrHigher
+        },
+        Arc::clone(&core),
+        Arc::clone(&hub),
+        Arc::clone(&cancel_map),
+    ));
+
+    // Give the server task a chance to park on read_exact(&mut hdr); trust_fn must NOT have run yet.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !called_med.load(Ordering::Acquire),
+        "trust_fn must NOT be called before the first frame bytes arrive"
+    );
+
+    send_client_frame(
+        &mut med_cw,
+        1,
+        ClientMsg::PatchSettings(FrontendSettingsPatch {
+            punct_style: Some(PunctStyle::Half),
+            ..FrontendSettingsPatch::default()
+        }),
+    )
+    .await;
+    match read_response_for(&mut med_cr, 1).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Settings(s)),
+            ..
+        } => {
+            assert_eq!(s.punct_style, PunctStyle::Half);
+        }
+        other => panic!("expected Ok(Settings) for deferred MediumOrHigher, got {other:?}"),
+    }
+    assert!(
+        called_med.load(Ordering::Acquire),
+        "trust_fn must have been called after first read"
+    );
+    drop(med_cw);
+    drop(med_cr);
+    let _ = tokio::time::timeout(Duration::from_secs(2), med_task).await;
+
+    // Case 2: LowOrAppContainer resolved after first read rejects first-message PatchSettings
+    let called_low = Arc::new(AtomicBool::new(false));
+    let called_low_c = Arc::clone(&called_low);
+    let (low_client, low_server) = tokio::io::duplex(16 * 1024);
+    let (low_sr, low_sw) = tokio::io::split(low_server);
+    let (mut low_cr, mut low_cw) = tokio::io::split(low_client);
+    let low_task = tokio::spawn(serve_lim2_connection_with_trust_fn(
+        low_sr,
+        low_sw,
+        move || {
+            called_low_c.store(true, Ordering::Release);
+            ClientTrust::LowOrAppContainer
+        },
+        Arc::clone(&core),
+        Arc::clone(&hub),
+        Arc::clone(&cancel_map),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!called_low.load(Ordering::Acquire));
+
+    send_client_frame(
+        &mut low_cw,
+        2,
+        ClientMsg::PatchSettings(FrontendSettingsPatch {
+            punct_style: Some(PunctStyle::Full),
+            ..FrontendSettingsPatch::default()
+        }),
+    )
+    .await;
+    match read_response_for(&mut low_cr, 2).await {
+        ServerFrame::Response {
+            result: Err(err), ..
+        } => assert_eq!(err.code, RpcErrorCode::PermissionDenied),
+        other => panic!("expected PermissionDenied for deferred LowOrAppContainer, got {other:?}"),
+    }
+    assert!(called_low.load(Ordering::Acquire));
+    drop(low_cw);
+    drop(low_cr);
+    let _ = tokio::time::timeout(Duration::from_secs(2), low_task).await;
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_lim2_acl_has_no_wd_exact_appcontainer_mask_and_rejects_second_instance() {
@@ -678,4 +780,54 @@ fn windows_lim2_acl_has_no_wd_exact_appcontainer_mask_and_rejects_second_instanc
         .expect_err("second first_pipe_instance(true) must fail");
     assert_eq!(second_err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
     drop(first);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_lim2_named_pipe_allows_medium_il_patch_settings_after_first_read() {
+    use llm_ime_backend::pipe::{create_lim2_pipe_server, run_lim2_pipe_listener};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let dir = temp_test_dir("win_pipe_trust");
+    let _cleanup = DirCleanup(dir.clone());
+    let (core, hub) = build_test_core(&dir, build_test_engine());
+    let cancel_map = Arc::new(SessionCancelMap::new());
+
+    let pipe_name = format!(r"\\.\pipe\llm_ime_t10_trust_{}", std::process::id());
+    let first = create_lim2_pipe_server(&pipe_name, true).expect("first pipe instance");
+    let listener_task = tokio::spawn(run_lim2_pipe_listener(
+        pipe_name.clone(),
+        first,
+        Arc::clone(&core),
+        Arc::clone(&hub),
+        Arc::clone(&cancel_map),
+    ));
+
+    let client = ClientOptions::new().open(&pipe_name).expect("open client pipe");
+    let (mut cr, mut cw) = tokio::io::split(client);
+    send_client_frame(
+        &mut cw,
+        1,
+        ClientMsg::PatchSettings(FrontendSettingsPatch {
+            punct_style: Some(PunctStyle::Half),
+            ..FrontendSettingsPatch::default()
+        }),
+    )
+    .await;
+    match tokio::time::timeout(Duration::from_secs(2), read_response_for(&mut cr, 1))
+        .await
+        .expect("timed out waiting for named-pipe PatchSettings response")
+    {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Settings(s)),
+            ..
+        } => {
+            assert_eq!(s.punct_style, PunctStyle::Half);
+        }
+        other => panic!("expected MediumOrHigher PatchSettings Ok after first read, got {other:?}"),
+    }
+
+    drop(cw);
+    drop(cr);
+    listener_task.abort();
 }

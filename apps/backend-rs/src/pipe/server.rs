@@ -81,7 +81,12 @@ async fn send_response(
     .is_ok()
 }
 
-/// Serves a single pure-`LIM2` full-duplex connection over generic async reader/writer halves.
+/// Serves a single pure-`LIM2` full-duplex connection over generic async reader/writer halves,
+/// resolving [`ClientTrust`] lazily immediately after the first frame header bytes are read.
+///
+/// On Windows, `ImpersonateNamedPipeClient` fails with `ERROR_CANNOT_IMPERSONATE` (1368) until
+/// at least one `ReadFile` succeeds on the named pipe, so trust evaluation must be deferred
+/// until after the first `read_exact` completes.
 ///
 /// No `LIM1`, MessagePack, or line-JSON fallback exists. Non-`LIM2` headers close the
 /// connection immediately.
@@ -89,10 +94,10 @@ async fn send_response(
 /// Backpressure & coalescing: settings pushes are delivered via `tokio::sync::watch` inside
 /// this connection's own writer task, so a stalled client can never block `SettingsHub` or
 /// other connections and receives only the latest coalesced snapshot when it resumes reading.
-pub async fn serve_lim2_connection<E, R, W>(
+pub async fn serve_lim2_connection_with_trust_fn<E, R, W, F>(
     mut reader: R,
     mut writer: W,
-    trust: ClientTrust,
+    trust_fn: F,
     core: Arc<BackendCore<E>>,
     settings_hub: Arc<SettingsHub>,
     cancel_map: Arc<SessionCancelMap>,
@@ -100,6 +105,7 @@ pub async fn serve_lim2_connection<E, R, W>(
     E: InferenceEngine + 'static,
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce() -> ClientTrust + Send + 'static,
 {
     let disconnected = Arc::new(AtomicBool::new(false));
     let _disconnect_guard = DisconnectGuard(Arc::clone(&disconnected));
@@ -143,10 +149,16 @@ pub async fn serve_lim2_connection<E, R, W>(
         }
     });
 
+    let mut trust_fn = Some(trust_fn);
+    let mut trust = ClientTrust::LowOrAppContainer;
+
     loop {
         let mut hdr = [0u8; 8];
         if reader.read_exact(&mut hdr).await.is_err() {
             break;
+        }
+        if let Some(resolve_trust) = trust_fn.take() {
+            trust = resolve_trust();
         }
         let payload_len = match decode_lim2_header(hdr) {
             Ok(len) => len,
@@ -379,7 +391,7 @@ mod win_listener {
 
     use crate::http::SettingsHub;
     use crate::pipe::security::{build_lim2_pipe_security_descriptor, determine_client_trust};
-    use crate::pipe::server::{serve_lim2_connection, SessionCancelMap};
+    use crate::pipe::server::{serve_lim2_connection_with_trust_fn, SessionCancelMap};
 
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 
@@ -405,6 +417,10 @@ mod win_listener {
     }
 
     /// Runs the accept loop starting from an already-bound first-instance pipe server.
+    ///
+    /// Client impersonation (`determine_client_trust`) is intentionally deferred until
+    /// after the first frame header bytes are read from the pipe, because Windows returns
+    /// `ERROR_CANNOT_IMPERSONATE` (1368) before the first `ReadFile`.
     pub async fn run_lim2_pipe_listener<E: InferenceEngine + 'static>(
         pipe_name: String,
         mut server: NamedPipeServer,
@@ -414,17 +430,24 @@ mod win_listener {
     ) -> io::Result<()> {
         loop {
             server.connect().await?;
-            let trust = determine_client_trust(server.as_raw_handle().cast());
             let connected = server;
             let next = create_lim2_pipe_server(&pipe_name, false)?;
             server = next;
 
+            // The split reader/writer hold Arc<NamedPipeServer> alive for the full connection,
+            // and trust_fn runs inside the reader loop immediately after the first read_exact.
+            let raw_pipe_handle = connected.as_raw_handle() as isize;
             let (reader, writer) = tokio::io::split(connected);
             let core_c = Arc::clone(&core);
             let hub_c = Arc::clone(&settings_hub);
             let cancel_c = Arc::clone(&cancel_map);
-            tokio::spawn(serve_lim2_connection(
-                reader, writer, trust, core_c, hub_c, cancel_c,
+            tokio::spawn(serve_lim2_connection_with_trust_fn(
+                reader,
+                writer,
+                move || determine_client_trust(raw_pipe_handle as *mut _),
+                core_c,
+                hub_c,
+                cancel_c,
             ));
         }
     }
@@ -432,3 +455,21 @@ mod win_listener {
 
 #[cfg(windows)]
 pub use win_listener::{create_lim2_pipe_server, run_lim2_pipe_listener};
+
+/// Thin wrapper over [`serve_lim2_connection_with_trust_fn`] for callers with a precomputed
+/// [`ClientTrust`] (such as cross-platform `tokio::io::duplex` tests).
+pub async fn serve_lim2_connection<E, R, W>(
+    reader: R,
+    writer: W,
+    trust: ClientTrust,
+    core: Arc<BackendCore<E>>,
+    settings_hub: Arc<SettingsHub>,
+    cancel_map: Arc<SessionCancelMap>,
+) where
+    E: InferenceEngine + 'static,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_lim2_connection_with_trust_fn(reader, writer, move || trust, core, settings_hub, cancel_map)
+        .await;
+}

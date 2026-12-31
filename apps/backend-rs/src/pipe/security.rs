@@ -110,7 +110,7 @@ mod win32 {
             return Err(io::Error::last_os_error());
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
         let ok = unsafe {
             GetTokenInformation(
                 token.0,
@@ -239,7 +239,7 @@ mod win32 {
         if label_needed == 0 {
             return ClientTrust::LowOrAppContainer;
         }
-        let mut label_buf = vec![0u8; label_needed as usize];
+        let mut label_buf = vec![0u64; (label_needed as usize).div_ceil(8)];
         let il_ok = unsafe {
             GetTokenInformation(
                 token.0,
