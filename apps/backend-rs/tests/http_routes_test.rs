@@ -1,0 +1,513 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use llm_ime_backend::http::bind::bind_exclusive_loopback_range;
+use llm_ime_backend::http::discovery::{remove_discovery_if_owned, write_discovery_atomic};
+use llm_ime_backend::http::{build_http_router, AppState, HttpOptions, SettingsHub};
+use llm_ime_be_core::test_support::ensure_linux_test_assets;
+use llm_ime_be_core::{BackendCore, LinguisticAssets, MockInferenceEngine};
+use llm_ime_proto::{BackendSettings, ServerDiscovery};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+
+struct RawHttpResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+impl RawHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| {
+            panic!("invalid JSON body ({e}) for status {}: {}", self.status, self.body)
+        })
+    }
+}
+
+async fn send_raw_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> RawHttpResponse {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect loopback test server");
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    let has_ct = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if !body.is_empty() && !has_ct {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).await.expect("write request");
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read response");
+    let text = String::from_utf8(buf).expect("valid utf-8 HTTP response");
+
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .expect("HTTP response header/body separator");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status code");
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    RawHttpResponse {
+        status,
+        headers,
+        body: resp_body.to_owned(),
+    }
+}
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "llm_ime_http_routes_{tag}_{}_{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn build_mock_engine() -> MockInferenceEngine {
+    let mut engine = MockInferenceEngine::new(4096, 512);
+    for ch in [
+        '你', '好', '世', '界', '中', '文', '测', '试', '我', '是', '在', '不', '的', '了', '啊',
+        '词', '库', '北', '京',
+    ] {
+        engine.register_token_str(&ch.to_string());
+    }
+    for word in ["你好", "世界", "中文", "测试", "我们", "北京"] {
+        engine.register_token_str(word);
+    }
+    for b in b'a'..=b'z' {
+        engine.register_token_bytes(vec![b]);
+    }
+    for b in b'0'..=b'9' {
+        engine.register_token_bytes(vec![b]);
+    }
+    engine.register_token_str(" ");
+    engine.register_token_str("\n");
+    engine
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
+    let root = unique_temp_dir("all17");
+    let data_dir = root.join("data");
+    let web_dist = root.join("web_dist");
+    let model_dir = root.join("model");
+    let runtime_dir = data_dir.join("runtime");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    fs::create_dir_all(&web_dist).expect("create web_dist");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+
+    let model_a = model_dir.join("alpha.gguf");
+    let model_b = model_dir.join("beta.gguf");
+    fs::write(&model_a, b"gguf-alpha").expect("write alpha.gguf");
+    fs::write(&model_b, b"gguf-beta-payload").expect("write beta.gguf");
+    fs::write(root.join("model-default.txt"), b"alpha.gguf\n").expect("write model-default.txt");
+
+    let user_words_path = data_dir.join("user-words.json");
+    let settings_path = data_dir.join("settings.json");
+    let session_env_path = data_dir.join("backend-launch.env");
+    let discovery_path = runtime_dir.join("server.json");
+    let foreign_discovery_path = runtime_dir.join("foreign.json");
+    let instance_id = "inst-t8-test-001".to_owned();
+
+    let assets_dir = ensure_linux_test_assets();
+    let assets = Arc::new(LinguisticAssets::load(&assets_dir).expect("load assets"));
+    let settings = BackendSettings::default();
+    let backend = Arc::new(
+        BackendCore::new(
+            build_mock_engine(),
+            assets,
+            &settings,
+            Some(user_words_path.clone()),
+        )
+        .expect("create BackendCore"),
+    );
+
+    let (tokio_listener, _host, port) =
+        bind_exclusive_loopback_range("127.0.0.1", 0).expect("bind port");
+
+    let settings_hub = Arc::new(SettingsHub::new(settings_path.clone(), settings));
+    let mut settings_rx = settings_hub.subscribe();
+    let initial_epoch = settings_rx.borrow().epoch;
+
+    let options = HttpOptions {
+        data_dir: data_dir.clone(),
+        web_dist: web_dist.clone(),
+        discovery_path: Some(discovery_path.clone()),
+        model_dir: Some(model_dir.clone()),
+        package_env_path: Some(root.join("package.env")),
+        loaded_model_path: model_a.to_string_lossy().into_owned(),
+        instance_id: instance_id.clone(),
+        port,
+        url: format!("http://127.0.0.1:{port}"),
+        shared_secret: Some("t8-secret".to_owned()),
+        session_ttl_ms: Some(123_456),
+        pipe_name: None,
+    };
+
+    let exited = Arc::new(AtomicBool::new(false));
+    let exit_notify = Arc::new(Notify::new());
+    let exited_cb = Arc::clone(&exited);
+    let notify_cb = Arc::clone(&exit_notify);
+
+    let mut state = AppState::new(Arc::clone(&backend), Arc::clone(&settings_hub), options);
+    state.exit_callback = Arc::new(move || {
+        exited_cb.store(true, Ordering::Release);
+        notify_cb.notify_waiters();
+    });
+    let state = Arc::new(state);
+
+    // Discovery atomic write + foreign owner guard check.
+    write_discovery_atomic(
+        &discovery_path,
+        &ServerDiscovery {
+            url: Some(format!("http://127.0.0.1:{port}")),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(port),
+            pid: Some(std::process::id()),
+            instance_id: Some(instance_id.clone()),
+            started_at: Some("1".to_owned()),
+        },
+    )
+    .expect("write owned discovery");
+    write_discovery_atomic(
+        &foreign_discovery_path,
+        &ServerDiscovery {
+            url: Some("http://127.0.0.1:49999".to_owned()),
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(49999),
+            pid: Some(99999),
+            instance_id: Some("other-instance".to_owned()),
+            started_at: Some("1".to_owned()),
+        },
+    )
+    .expect("write foreign discovery");
+    assert!(
+        !remove_discovery_if_owned(&foreign_discovery_path, &instance_id)
+            .expect("foreign removal check")
+    );
+    assert!(foreign_discovery_path.exists());
+
+    let app = build_http_router(Arc::clone(&state));
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tokio_listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let auth = ("Authorization", "Bearer t8-secret");
+
+    // 1. GET /api/status (open even when shared secret is configured)
+    let resp = send_raw_request(port, "GET", "/api/status", &[], "").await;
+    assert_eq!(resp.status, 200);
+    let st = resp.json();
+    assert!(st.get("readyAt").is_some());
+    assert!(st.get("userWordCount").is_some());
+    assert!(st.get("contextTokenCount").is_some());
+    assert!(st.get("lastCandidateCount").is_some());
+    assert!(st.get("ziCount").is_some());
+    assert_eq!(st["port"].as_u64(), Some(u64::from(port)));
+    assert_eq!(st["url"].as_str(), Some(format!("http://127.0.0.1:{port}").as_str()));
+    assert!(st["pid"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(st["instanceId"].as_str(), Some(instance_id.as_str()));
+    assert_eq!(st["device"]["kind"].as_str(), Some("cpu"));
+    assert_eq!(st["device"]["backend"].as_str(), Some("cpu"));
+    assert_eq!(st["device"]["available"].as_bool(), Some(true));
+
+    // 2. GET /api/devices (Option A 4-entry array)
+    let resp = send_raw_request(port, "GET", "/api/devices", &[], "").await;
+    assert_eq!(resp.status, 200);
+    let devices = resp.json();
+    let arr = devices.as_array().expect("devices array");
+    assert_eq!(arr.len(), 4);
+    assert_eq!(arr[0]["kind"], "cpu");
+    assert_eq!(arr[0]["available"], true);
+    assert_eq!(arr[1]["kind"], "igpu");
+    assert_eq!(arr[2]["kind"], "npu");
+    assert_eq!(arr[2]["available"], false);
+    assert_eq!(arr[2]["note"], "暂不支持 NPU 推理");
+    assert_eq!(arr[3]["kind"], "dgpu");
+
+    // 3. GET /api/models
+    let resp = send_raw_request(port, "GET", "/api/models", &[], "").await;
+    assert_eq!(resp.status, 200);
+    let models = resp.json();
+    assert_eq!(models["defaultId"], "alpha.gguf");
+    assert_eq!(models["current"]["id"], "alpha.gguf");
+    assert_eq!(models["next"]["source"], "model-default");
+    assert_eq!(models["models"].as_array().unwrap().len(), 2);
+    assert!(models.get("sessionEnvPath").is_some());
+    assert!(models.get("packageEnvPath").is_some());
+
+    // 4. GET /api/settings
+    let resp = send_raw_request(port, "GET", "/api/settings", &[], "").await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.json().get("settings").is_some());
+
+    // 5. POST /api/settings invalid patches -> 400 and disk untouched
+    for bad in [
+        json!({ "contextSlots": 2 }),
+        json!({ "pageSize": 0 }),
+        json!({ "model": "ghost.gguf" }),
+    ] {
+        let resp = send_raw_request(port, "POST", "/api/settings", &[], &bad.to_string()).await;
+        assert_eq!(resp.status, 400, "bad patch should fail: {bad}");
+    }
+    assert!(!settings_path.exists());
+    assert!(!session_env_path.exists());
+    assert_eq!(settings_rx.borrow().epoch, initial_epoch);
+
+    // Valid POST /api/settings updates device, contextSize, model and bumps watch epoch
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({
+            "device": "igpu",
+            "contextSize": 2048,
+            "model": "beta.gguf"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let saved = resp.json();
+    assert_eq!(saved["deviceSync"]["changed"], true);
+    assert_eq!(saved["contextSync"]["changed"], true);
+    assert_eq!(saved["modelSync"]["changed"], true);
+    assert_eq!(saved["modelSync"]["cleared"], false);
+    assert!(settings_path.exists());
+    let env_text = fs::read_to_string(&session_env_path).expect("read backend-launch.env");
+    assert!(env_text.contains("LLM_IME_DEVICE=igpu"));
+    assert!(env_text.contains("LLM_IME_CTX=2048"));
+    assert!(env_text.contains("LLM_IME_SLOTS=1"));
+    assert!(env_text.contains("LLM_IME_MODEL="));
+    assert!(env_text.contains("beta.gguf"));
+    assert!(settings_rx.changed().await.is_ok());
+    let epoch_after_set = settings_rx.borrow_and_update().epoch;
+    assert!(epoch_after_set > initial_epoch);
+
+    // model: "" clears LLM_IME_MODEL line
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "model": "" }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let cleared = resp.json();
+    assert_eq!(cleared["modelSync"]["cleared"], true);
+    let env_text = fs::read_to_string(&session_env_path).expect("read env after clear");
+    assert!(!env_text.contains("LLM_IME_MODEL="));
+    assert!(settings_rx.changed().await.is_ok());
+    assert!(settings_rx.borrow_and_update().epoch > epoch_after_set);
+
+    // 6. POST /api/backend/restart without runtime/backend-launch.txt -> 409
+    let resp = send_raw_request(port, "POST", "/api/backend/restart", &[], "{}").await;
+    assert_eq!(resp.status, 409);
+
+    // 7. POST /api/candidates & /api/commit (empty text -> 400) & /api/learntext
+    let resp = send_raw_request(port, "POST", "/api/commit", &[], r#"{"text":""}"#).await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.json()["error"], "未提供文本内容");
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/commit",
+        &[],
+        &json!({ "text": "你好", "new": true, "update": false }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.json().get("committedText").is_some());
+
+    let resp = send_raw_request(port, "POST", "/api/candidates", &[], r#"{"keys":"nihao"}"#).await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.json().is_array());
+
+    let resp = send_raw_request(port, "POST", "/api/learntext", &[], r#"{"text":"世界"}"#).await;
+    assert_eq!(resp.status, 200);
+
+    // 8. GET /api/userdata, /api/context, /api/inputlog
+    let resp = send_raw_request(port, "GET", "/api/userdata", &[], "").await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.json().get("words").is_some());
+
+    let resp = send_raw_request(port, "GET", "/api/context", &[], "").await;
+    assert_eq!(resp.status, 200);
+    let ctx = resp.json();
+    assert!(ctx.get("sessionId").is_some());
+    assert!(ctx.get("words").is_some());
+    assert!(ctx.get("context").is_some());
+
+    let resp = send_raw_request(port, "GET", "/api/inputlog", &[], "").await;
+    assert_eq!(resp.status, 200);
+
+    // 9. /api/ime/* routes (missing Bearer -> 401; missing sessionId -> 400)
+    let resp = send_raw_request(port, "GET", "/api/ime/health", &[], "").await;
+    assert_eq!(resp.status, 401);
+
+    let resp = send_raw_request(port, "GET", "/api/ime/health", &[auth], "").await;
+    assert_eq!(resp.status, 200);
+    let health = resp.json();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["sessionTtlMs"], 123_456);
+    assert!(health.get("activeSessionId").is_some());
+    assert!(health.get("sessionCount").is_some());
+
+    let resp = send_raw_request(port, "POST", "/api/ime/session", &[auth], r#"{"sessionId":"s1"}"#).await;
+    assert_eq!(resp.status, 200);
+    let sess = resp.json();
+    assert_eq!(sess["sessionId"], "s1");
+    assert!(sess["expiresAt"].is_null());
+
+    let resp = send_raw_request(port, "POST", "/api/ime/warmup", &[auth], r#"{"sessionId":"s2"}"#).await;
+    assert_eq!(resp.status, 200);
+    let warm = resp.json();
+    assert_eq!(warm["sessionId"], "s2");
+    assert!(warm["activated"].is_boolean());
+    assert!(warm["restoredFromSnapshot"].is_boolean());
+    assert!(warm["tookMs"].is_number());
+    assert!(warm["totalMs"].is_number());
+    assert!(warm["activeSessionId"].is_string());
+    assert!(warm["sessionCount"].is_number());
+    assert!(warm["expiresAt"].is_null());
+
+    for path in ["/api/ime/candidates", "/api/ime/commit", "/api/ime/reset"] {
+        let resp = send_raw_request(port, "POST", path, &[auth], r#"{}"#).await;
+        assert_eq!(resp.status, 400, "missing sessionId on {path}");
+        assert_eq!(resp.json()["error"], "sessionId 必填");
+    }
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/ime/candidates",
+        &[auth],
+        r#"{"sessionId":"s2","keys":"ni"}"#,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.json().is_array());
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/ime/commit",
+        &[auth],
+        r#"{"sessionId":"s2","text":"北京"}"#,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/ime/reset",
+        &[auth],
+        r#"{"sessionId":"s2"}"#,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+
+    // 10. Static assets: missing index.html -> 503 plain text; present -> 200
+    let resp = send_raw_request(port, "GET", "/", &[], "").await;
+    assert_eq!(resp.status, 503);
+    assert!(
+        resp.header("content-type")
+            .unwrap_or("")
+            .starts_with("text/plain")
+    );
+
+    fs::create_dir_all(web_dist.join("assets")).expect("create assets dir");
+    fs::write(web_dist.join("index.html"), "<html><body>ok</body></html>")
+        .expect("write index.html");
+    fs::write(web_dist.join("assets").join("app.js"), "console.log('ok');")
+        .expect("write app.js");
+
+    let resp = send_raw_request(port, "GET", "/", &[], "").await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.contains("ok"));
+
+    let resp = send_raw_request(port, "GET", "/assets/app.js", &[], "").await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.contains("console.log"));
+
+    // 11. POST /api/quit-for-update?spawn=0 -> bounded 250ms user-word flush + discovery cleanup + exit callback within 500ms
+    backend.commit(llm_ime_be_core::CommitReq {
+        session_id: "s2".to_owned(),
+        text: "测试".to_owned(),
+        is_new: true,
+        update: true,
+        learn: true,
+    });
+    let resp = send_raw_request(port, "POST", "/api/quit-for-update?spawn=0", &[], "{}").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.json(),
+        json!({ "quitting": true, "spawn": false, "relaunched": false })
+    );
+
+    tokio::time::timeout(Duration::from_millis(500), exit_notify.notified())
+        .await
+        .expect("exit callback must fire within 500ms window");
+    assert!(exited.load(Ordering::Acquire));
+    assert!(user_words_path.exists(), "user-words.json must be flushed before exit");
+    assert!(!discovery_path.exists(), "owned discovery file must be removed before exit");
+    assert!(foreign_discovery_path.exists(), "foreign discovery file must remain untouched");
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
