@@ -3,12 +3,17 @@
 pub mod com;
 pub mod dll_state;
 pub mod ffi_guard;
+pub mod ipc;
 pub mod sta_cell;
 pub mod tsf;
 
 pub use com::class_factory::{dll_can_unload_now, dll_get_class_object, ClassFactory};
 pub use com::registration::{dll_register_server, dll_unregister_server};
 pub use dll_state::{dll_instance, module_ref_count, set_dll_instance, ModuleRefGuard};
+pub use ipc::{
+    BackendWorker, OverlappedReadOp, OverlappedWriteOp, WorkerEvent, WorkerMetrics,
+    WM_BACKEND_RESULT,
+};
 pub use sta_cell::StaCell;
 pub use tsf::display_attribute::{DisplayAttributeEnum, DisplayAttributeInfo};
 pub use tsf::guids::{

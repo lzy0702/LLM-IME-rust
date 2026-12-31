@@ -288,6 +288,7 @@ version = "0.9.2"
 dependencies = [
  "llm-ime-fe-core",
  "llm-ime-proto",
+ "serde_json",
  "windows",
  "windows-core",
 ]
