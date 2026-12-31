@@ -431,6 +431,7 @@ dependencies = [
  "axum",
  "http",
  "llm-ime-be-core",
+ "llm-ime-fe-core",
  "llm-ime-llama",
  "llm-ime-proto",
  "serde",
