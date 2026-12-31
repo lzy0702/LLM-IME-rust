@@ -1,34 +1,49 @@
-import net from "node:net";
+import { Lim2Client } from "./lib/lim2-client.mjs";
 
-const PIPE = "\\\\.\\pipe\\llm_ime";
+const PIPE = process.env.LLM_IME_PIPE || "\\\\.\\pipe\\llm_ime";
+const client = new Lim2Client();
+await client.connect(PIPE);
 
-function call(payload) {
-	return new Promise((resolve, reject) => {
-		const t0 = performance.now();
-		const sock = net.connect(PIPE);
-		let buf = "";
-		sock.on("connect", () => sock.write(JSON.stringify(payload) + "\n"));
-		sock.on("data", (d) => {
-			buf += d.toString("utf-8");
-			const i = buf.indexOf("\n");
-			if (i >= 0) {
-				const ms = performance.now() - t0;
-				sock.end();
-				resolve({ ms: +ms.toFixed(1), resp: JSON.parse(buf.slice(0, i)) });
-			}
-		});
-		sock.on("error", reject);
-		setTimeout(() => { sock.destroy(); reject(new Error("timeout")); }, 5000);
-	});
+try {
+  const t0 = performance.now();
+  const sess = await client.hello({ sessionId: "", warmup: true });
+  const sid = sess.ok.sessionId;
+  console.log(
+    "hello:",
+    +(performance.now() - t0).toFixed(1),
+    "ms",
+    JSON.stringify(sess.ok).slice(0, 80),
+  );
+
+  let gen = 1;
+  for (const rawKeys of ["nihao", "women", "zhongguo"]) {
+    const tk = performance.now();
+    const r = await client.queryCandidates({
+      sessionId: sid,
+      generation: gen++,
+      rawKeys,
+      limit: 512,
+    });
+    const words = (r.ok.items || []).slice(0, 4).map((c) => c.word).join(",");
+    console.log(
+      `candidates ${rawKeys}: ${+(performance.now() - tk).toFixed(1)} ms -> ${words}`,
+    );
+  }
+
+  const tc = performance.now();
+  const com = await client.commit({
+    sessionId: sid,
+    text: "你好",
+    isNew: true,
+    update: true,
+    learn: true,
+  });
+  console.log(
+    "commit:",
+    +(performance.now() - tc).toFixed(1),
+    "ms",
+    JSON.stringify(com.ok).slice(0, 80),
+  );
+} finally {
+  client.close();
 }
-
-const sess = await call({ type: "session" });
-console.log("session:", sess.ms, "ms", JSON.stringify(sess.resp).slice(0, 80));
-const sid = sess.resp.sessionId;
-for (const keys of ["nihao", "women", "zhongguo"]) {
-	const r = await call({ type: "candidates", sessionId: sid, keys });
-	const words = (r.resp.candidates || []).slice(0, 4).map((c) => c.word).join(",");
-	console.log(`candidates ${keys}: ${r.ms} ms -> ${words}`);
-}
-const com = await call({ type: "commit", sessionId: sid, text: "你好", new: true });
-console.log("commit:", com.ms, "ms", JSON.stringify(com.resp).slice(0, 60));
