@@ -3,6 +3,7 @@
 pub mod char_index;
 pub mod charset;
 pub mod engine;
+pub mod pinyin;
 pub mod test_support;
 pub mod utf8;
 
@@ -11,6 +12,10 @@ pub use charset::CharsetConverter;
 pub use engine::{
     CancelToken, DeviceBackend, DeviceInfo, DeviceKind, InferenceEngine, KvPos,
     MockInferenceEngine, TokenId,
+};
+pub use pinyin::{
+    PinyinOptions, PinyinSegmentation, SegmentationKind, ZiIndAndKey, ZiIndL, is_full_pinyin,
+    pinyin_segmentations,
 };
 pub use utf8::{align_utf8_token_start, is_utf8_continuation_byte};
 
