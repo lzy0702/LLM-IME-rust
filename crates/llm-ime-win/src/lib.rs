@@ -5,6 +5,7 @@ pub mod dll_state;
 pub mod ffi_guard;
 pub mod ipc;
 pub mod sta_cell;
+pub mod system;
 pub mod tsf;
 pub mod ui;
 
@@ -16,6 +17,11 @@ pub use ipc::{
     WM_BACKEND_RESULT,
 };
 pub use sta_cell::StaCell;
+pub use system::{
+    current_process_session_id, default_session_pipe_path, grant_appcontainer_frontend_rx_acl,
+    install_crash_dump_handler_if_enabled, launch_backend_process, open_admin_page,
+    session_data_dir, write_diagnostic, write_minidump_for_path,
+};
 pub use tsf::display_attribute::{DisplayAttributeEnum, DisplayAttributeInfo};
 pub use tsf::guids::{
     tsf_categories, GUID_CANDIDATE_UI_ELEMENT, GUID_DISPLAY_ATTRIBUTE, GUID_FUNCTION_PROVIDER,

@@ -241,6 +241,13 @@ fn worker_loop(pipe_path: String, hwnd_raw: Option<isize>, shared: Arc<SharedSta
             m.reconnects += 1;
         }
 
+        // Only trigger cold-start backend launch for the default session pipe so
+        // isolated test pipes never spawn a production backend process.
+        if pipe_path.eq_ignore_ascii_case(&crate::system::runtime_paths::default_session_pipe_path())
+        {
+            let _ = crate::system::backend_launcher::launch_backend_process();
+        }
+
         // Surface offline for any queued candidate request while disconnected.
         loop {
             let cmd = {
