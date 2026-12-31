@@ -137,12 +137,20 @@ final class LlmImeController: IMKInputController {
         if mask.contains(.updatePreedit) {
             let preedit = state?.preedit ?? ""
             if !preedit.isEmpty {
-                let attrs: [NSAttributedString.Key: Any] = [
-                    NSAttributedString.Key(rawValue: kTSMHiliteStyle as String): kTSMHiliteSelectedRawText,
-                    NSAttributedString.Key.underlineStyle: NSUnderlineStyle.single.rawValue,
-                ]
-                let marked = NSAttributedString(string: preedit, attributes: attrs)
                 let endLocation = preedit.utf16.count
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                ]
+                if let markAttrs = mark(forStyle: Int(kTSMHiliteSelectedRawText), at: NSRange(location: 0, length: endLocation)) {
+                    for (key, value) in markAttrs {
+                        if let attrKey = key as? NSAttributedString.Key {
+                            attrs[attrKey] = value
+                        } else if let strKey = key as? String {
+                            attrs[NSAttributedString.Key(rawValue: strKey)] = value
+                        }
+                    }
+                }
+                let marked = NSAttributedString(string: preedit, attributes: attrs)
                 activeClient?.setMarkedText(
                     marked,
                     selectionRange: NSRange(location: endLocation, length: 0),
