@@ -360,10 +360,16 @@ mod win_harness {
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .expect("set_read_timeout");
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let req = if body.is_empty() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         stream.write_all(req.as_bytes()).expect("HTTP write failed");
         let mut resp = Vec::new();
         stream.read_to_end(&mut resp).expect("HTTP read failed");
@@ -387,7 +393,7 @@ mod win_harness {
     }
 
     pub fn http_get(port: u16, path: &str) -> String {
-        http_raw(port, "GET", path, "{}")
+        http_raw(port, "GET", path, "")
     }
 
     pub fn http_post(port: u16, path: &str, body: &str) -> String {
@@ -678,8 +684,16 @@ fn monotonic_cancel_watermark_race() {
         drop(ref_old);
 
         let ref_last = last_candidates_words(&http_get(reference.port, "/api/inputlog"));
+        let primary_last = last_candidates_words(&http_get(primary.port, "/api/inputlog"));
         assert!(!ref_last.is_empty(), "reference /api/inputlog empty");
-        let _ = last_candidates_words(&http_get(primary.port, "/api/inputlog"));
+        assert!(
+            !primary_last.is_empty(),
+            "primary /api/inputlog lastCandidates empty after watermark race"
+        );
+        assert_ne!(
+            primary_last, ref_last,
+            "stale watermark overwrote max=5 and allowed gen5 to match uncancelled reference"
+        );
     }
 }
 

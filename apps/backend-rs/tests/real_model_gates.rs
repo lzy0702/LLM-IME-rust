@@ -213,11 +213,23 @@ fn user_words_t1_to_t10_full_708k_dict() {
     let t4_pairs: usize = t4.ngrams().values().map(|m| m.len()).sum();
     assert_eq!(t4_pairs, NGRAM_MAX_PAIRS, "T4 global n-gram cap 4096");
 
-    // T5-T7: corrupted JSON resilience.
+    // T5-T7: corrupted JSON resilience (clears lexicon, does not panic, returns true).
     let bad_path = dir.join("bad_user_words.json");
     fs::write(&bad_path, "{broken json").expect("write bad json");
     let mut t_bad = UserLexicon::new(true);
-    let _ = t_bad.load(&bad_path, Some(&ci));
+    t_bad.counts_mut().insert("残留词".to_owned(), 9);
+    assert!(
+        t_bad.load(&bad_path, Some(&ci)),
+        "T5-T7 load on corrupt JSON should handle gracefully"
+    );
+    assert!(
+        t_bad.counts().is_empty(),
+        "T5-T7 corrupt JSON load must clear stale counts"
+    );
+    assert!(
+        t_bad.ngrams().is_empty(),
+        "T5-T7 corrupt JSON load must keep ngrams empty"
+    );
 
     // T8: full capacity 16,384 words + 4,096 N-grams persist + load P95 < 30ms.
     let mut full = UserLexicon::new(true);
@@ -400,10 +412,16 @@ mod gate_proc {
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .expect("set_read_timeout");
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let req = if body.is_empty() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         stream.write_all(req.as_bytes()).expect("HTTP write");
         let mut resp = Vec::new();
         stream.read_to_end(&mut resp).expect("HTTP read");
@@ -457,9 +475,11 @@ fn real_model_replay_gate() {
                     "{{\"fuzzy\":{fuzzy},\"shuangpin\":{shuangpin},\"camelCaseEnglish\":false}}"
                 ),
             );
-            let _ = gate_proc::http_json(backend.port, "POST", "/api/ime/reset", "{}");
+            let session_body = serde_json::json!({ "sessionId": "replay-gate" }).to_string();
+            let _ = gate_proc::http_json(backend.port, "POST", "/api/ime/reset", &session_body);
             if case.context != "-" {
                 let body = serde_json::json!({
+                    "sessionId": "replay-gate",
                     "text": case.context,
                     "new": true,
                     "learn": false
@@ -467,11 +487,14 @@ fn real_model_replay_gate() {
                 .to_string();
                 let _ = gate_proc::http_json(backend.port, "POST", "/api/ime/commit", &body);
             }
-            let cand_body = serde_json::json!({ "keys": case.keys }).to_string();
+            let cand_body = serde_json::json!({
+                "sessionId": "replay-gate",
+                "keys": case.keys
+            })
+            .to_string();
             let resp = gate_proc::http_json(backend.port, "POST", "/api/ime/candidates", &cand_body);
             let top5: Vec<String> = resp
-                .get("candidates")
-                .and_then(|v| v.as_array())
+                .as_array()
                 .map(|arr| {
                     arr.iter()
                         .take(5)
@@ -534,16 +557,20 @@ fn real_model_replay_gate() {
 #[test]
 #[ignore = "requires Windows real model (MiniCPM5 or MNN), assets, and compiled llm_ime_backend.exe"]
 fn real_model_chat_template_and_context_25pct_retention() {
-    // Pure hysteresis retention formula check (25% target retention).
-    let retained_1024 = compute_retained_user_tokens(120, 1024);
-    assert!(
-        retained_1024 > 0 && retained_1024 <= 1024,
-        "retained_1024 out of bounds: {retained_1024}"
+    // Verify exact hysteresis retention formula from llm-ime-be-core:
+    // - At n_ctx=4096 (max_count=4032), 25% target is 1008 > prompt_len(120) + 512(floor) = 632,
+    //   so retained user tokens == 1008 - 120 = 888.
+    let retained_4096 = compute_retained_user_tokens(120, 4096);
+    assert_eq!(
+        retained_4096, 888,
+        "retained_4096 should match 25% target minus prompt_len"
     );
-    let expected_cap = ((1024.0_f64 - 64.0) * 0.25) as usize;
-    assert!(
-        retained_1024 <= expected_cap.saturating_add(16),
-        "retained_1024={retained_1024} exceeded ~25% hysteresis target ({expected_cap})"
+    // - At n_ctx=1024 (max_count=960), trigger=864, hysteresis=192, safe_ceiling=672;
+    //   floor target max(240, 120+512)=632 <= 672, so retained user tokens == 632 - 120 = 512.
+    let retained_1024 = compute_retained_user_tokens(120, 1024);
+    assert_eq!(
+        retained_1024, 512,
+        "retained_1024 should match 512-token user tail floor capped by safe_ceiling"
     );
 
     #[cfg(not(windows))]
@@ -561,15 +588,31 @@ fn real_model_chat_template_and_context_25pct_retention() {
             .unwrap_or_else(|| "cpu".to_owned());
 
         // Use ctx 1024 so a ~10.6KB CJK commit crosses the 90% trim threshold.
+        // Also verifies GGUF models with large tokenizer.chat_template (e.g. MiniCPM5 9,062 bytes)
+        // tokenize the system prompt cleanly (> 0 context tokens) and decode candidates normally.
+        let model_bytes = fs::read(&model).unwrap_or_default();
+        let has_chat_template_key = model_bytes
+            .windows(b"tokenizer.chat_template".len())
+            .any(|w| w == b"tokenizer.chat_template");
+        println!(
+            "chat_template gate: model={} has_tokenizer_chat_template_key={has_chat_template_key}",
+            model.display()
+        );
+        assert!(
+            !model_bytes.is_empty(),
+            "LLM_IME_GATE_MODEL is missing or empty: {}",
+            model.display()
+        );
+
         let backend = gate_proc::BackendInstance::spawn(&exe, &model, &assets, &device, "1024", 42200);
-        let status_before = gate_proc::http_json(backend.port, "GET", "/api/status", "{}");
-        let prompt_tokens = status_before
-            .get("promptTokenCount")
+        let status_before = gate_proc::http_json(backend.port, "GET", "/api/status", "");
+        let ctx_before = status_before
+            .get("contextTokenCount")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         assert!(
-            prompt_tokens > 0,
-            "chat template prompt tokenization returned 0 tokens"
+            ctx_before > 0,
+            "chat template prompt tokenization returned 0 contextTokenCount"
         );
 
         let base = "今天天气很好我们去北京旅游看看国宝博物馆和长城还有吃炸酱面吃烤串再去后海吃海鲜\
@@ -580,6 +623,7 @@ fn real_model_chat_template_and_context_25pct_retention() {
             big_text.push_str(&big_text.clone());
         }
         let commit_body = serde_json::json!({
+            "sessionId": "template-trim-gate",
             "text": big_text,
             "new": true,
             "learn": false
@@ -587,22 +631,23 @@ fn real_model_chat_template_and_context_25pct_retention() {
         .to_string();
         let _ = gate_proc::http_json(backend.port, "POST", "/api/ime/commit", &commit_body);
 
-        let status_after = gate_proc::http_json(backend.port, "GET", "/api/status", "{}");
+        let status_after = gate_proc::http_json(backend.port, "GET", "/api/status", "");
         let ctx_after = status_after
             .get("contextTokenCount")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
+        let cand_body = serde_json::json!({
+            "sessionId": "template-trim-gate",
+            "keys": "nihao"
+        })
+        .to_string();
         let cand_resp =
-            gate_proc::http_json(backend.port, "POST", "/api/ime/candidates", "{\"keys\":\"nihao\"}");
-        let cand_count = cand_resp
-            .get("candidates")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+            gate_proc::http_json(backend.port, "POST", "/api/ime/candidates", &cand_body);
+        let cand_count = cand_resp.as_array().map(|a| a.len()).unwrap_or(0);
         assert!(cand_count > 0, "candidates empty after chat-template decode and trim");
         assert!(
-            ctx_after < 1024 && ctx_after >= prompt_tokens,
-            "expected trim to retain ~25% context: prompt={prompt_tokens} after={ctx_after}"
+            ctx_after < 1024 && ctx_after >= ctx_before,
+            "expected trim to retain context within hysteresis bounds: before={ctx_before} after={ctx_after}"
         );
     }
 }
