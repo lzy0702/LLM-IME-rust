@@ -52,6 +52,8 @@ pub fn bind_exclusive_loopback_range(
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         #[cfg(windows)]
         set_exclusive_addr_use(&socket)?;
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
         socket.set_nonblocking(true)?;
 
         let addr = SocketAddr::from((ip, port));
