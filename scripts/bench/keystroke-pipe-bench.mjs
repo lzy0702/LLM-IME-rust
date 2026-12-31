@@ -157,6 +157,7 @@ async function run() {
   }
 
   const inWindow = (tsMs) => {
+    if (opts.stdinControl && windowStartMs === null) return false;
     if (windowStartMs !== null && tsMs < windowStartMs) return false;
     if (windowEndMs !== null && tsMs > windowEndMs) return false;
     return true;
@@ -192,7 +193,6 @@ async function run() {
           const raw = entry.rawKeys;
           const inFlight = [];
           let lastQueryPromise = null;
-          let lastQuerySentPerf = 0;
 
           for (let i = 1; i <= raw.length; i++) {
             if (stopRequested || Date.now() >= maxEndMs) break;
@@ -215,7 +215,7 @@ async function run() {
               physicalKeys++;
             }
 
-            const tracker = { gen: curGen, done: false };
+            const tracker = { gen: curGen, done: false, promise: null };
             inFlight.push(tracker);
 
             const p = client
@@ -244,8 +244,8 @@ async function run() {
                 return null;
               });
 
+            tracker.promise = p;
             lastQueryPromise = p;
-            lastQuerySentPerf = sendPerf;
 
             if (cancelInFlight) {
               if (i < raw.length && delayMs > 0) {
@@ -260,13 +260,11 @@ async function run() {
           }
 
           if (cancelInFlight && inFlight.length > 0) {
-            const settled = await Promise.all(inFlight.map(() => lastQueryPromise));
-            const last = settled[0];
+            const settled = await Promise.all(inFlight.map((t) => t.promise));
+            const last = settled[settled.length - 1];
             if (last && last.res?.ok?.type === "Candidates" && inWindow(last.doneWallMs)) {
-              burstTailLatenciesMs.push(performance.now() - lastQuerySentPerf);
+              burstTailLatenciesMs.push(last.dt);
             }
-            // Wait briefly for cancelled generations to drain cleanly before committing.
-            await sleep(5);
           } else if (lastQueryPromise) {
             const last = await lastQueryPromise;
             if (last && last.res?.ok?.type === "Candidates" && inWindow(last.doneWallMs)) {

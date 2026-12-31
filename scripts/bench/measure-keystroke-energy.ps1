@@ -172,7 +172,7 @@ foreach ($dev in $Devices.Split(",")) {
       $psi.UseShellExecute = $false
       $psi.RedirectStandardInput = $true
       $psi.RedirectStandardOutput = $true
-      $psi.RedirectStandardError = $true
+      $psi.RedirectStandardError = $false
       $proc = [System.Diagnostics.Process]::Start($psi)
     } else {
       $csPath = Join-Path $PSScriptRoot "E2eKeystrokeProbe.cs"
@@ -184,7 +184,7 @@ foreach ($dev in $Devices.Split(",")) {
       $psi.Arguments = "--keys nihao --rounds 20 --interval-ms 150 --burst-interval-ms 70"
       $psi.UseShellExecute = $false
       $psi.RedirectStandardOutput = $true
-      $psi.RedirectStandardError = $true
+      $psi.RedirectStandardError = $false
       $proc = [System.Diagnostics.Process]::Start($psi)
     }
 

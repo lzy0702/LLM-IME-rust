@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -421,6 +421,11 @@ test("keystroke-pipe-bench.mjs drives persistent LIM2 mock socket with increment
     assert.ok(result.physicalKeys > 0);
     assert.ok(result.completedKeys > 0);
     assert.ok(result.cancelledKeys > 0, "burst-70ms must trigger in-band CancelGeneration");
+    assert.equal(
+      result.completedKeys + result.cancelledKeys,
+      result.physicalKeys,
+      "all in-flight burst queries must drain before commit/exit",
+    );
     assert.ok(mock.stats.cancels > 0, "mock server must receive CancelGeneration frames");
     assert.ok(result.chars > 0);
     assert.ok(Array.isArray(result.candLatenciesMs));
@@ -433,3 +438,55 @@ test("keystroke-pipe-bench.mjs drives persistent LIM2 mock socket with increment
     await mock.close();
   }
 });
+
+test("keystroke-pipe-bench.mjs --stdin-control excludes warmup keystrokes before START", async () => {
+  const mock = await startMockLim2Server({ queryDelayMs: 5 });
+  const scriptPath = path.join(__dirname, "keystroke-pipe-bench.mjs");
+  const corpusPath = path.join(__dirname, "corpus-keystrokes.json");
+
+  try {
+    const child = spawn(
+      process.execPath,
+      [
+        scriptPath,
+        "--pipe",
+        mock.socketPath,
+        "--protocol",
+        "lim2",
+        "--corpus",
+        corpusPath,
+        "--scenario",
+        "max-throughput",
+        "--slices",
+        "jianpin",
+        "--stdin-control",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString("utf-8")));
+    child.stderr.on("data", (d) => (stderr += d.toString("utf-8")));
+
+    // Let warmup run without sending START.
+    await new Promise((r) => setTimeout(r, 120));
+    const warmupQueries = mock.stats.queries;
+    assert.ok(warmupQueries > 0, "mock server should receive warmup traffic before START");
+
+    // Immediately stop before any START arrives: all warmup work must be excluded.
+    child.stdin.write("STOP\n");
+    child.stdin.end();
+
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    assert.equal(code, 0, `expected exit 0, got ${code}, stderr=${stderr}`);
+    const result = JSON.parse(stdout.trim());
+    assert.equal(result.physicalKeys, 0, "warmup keystrokes before START must not be counted");
+    assert.equal(result.completedKeys, 0, "warmup completions before START must not be counted");
+    assert.equal(result.commits, 0, "warmup commits before START must not be counted");
+    assert.equal(result.chars, 0, "warmup chars before START must not be counted");
+  } finally {
+    await mock.close();
+  }
+});
+

@@ -389,6 +389,11 @@ namespace LlmImeBench
             List<double> tPresented = new List<double>();
             List<double> tCommit = new List<double>();
             List<double> tBurstTail = new List<double>();
+            int physicalKeys = 0;
+            int completedKeys = 0;
+            int cancelledKeys = 0;
+            int commits = 0;
+            int chars = 0;
 
             try
             {
@@ -406,6 +411,7 @@ namespace LlmImeBench
 
                         long tSend = QpcNow();
                         SendVk(CharToVk(keys[k]));
+                        physicalKeys++;
 
                         if (WaitFor(() => Volatile.Read(ref _lastPreeditQpc) > tSend, 500))
                         {
@@ -418,6 +424,7 @@ namespace LlmImeBench
                             1500);
                         if (gotIme)
                         {
+                            completedKeys++;
                             long ready = Math.Max(
                                 Volatile.Read(ref _lastImeChangeQpc),
                                 Volatile.Read(ref _lastImeShowQpc));
@@ -444,6 +451,10 @@ namespace LlmImeBench
                         1500);
                     if (committed)
                     {
+                        commits++;
+                        string afterCommit = GetEditText();
+                        int delta = afterCommit.Length - beforeCommit.Length;
+                        if (delta > 0) chars += delta;
                         long hide = Volatile.Read(ref _lastImeHideQpc);
                         tCommit.Add(QpcDiffMs(tCommitSend, hide > tCommitSend ? hide : QpcNow()));
                     }
@@ -462,6 +473,7 @@ namespace LlmImeBench
                         Volatile.Write(ref _lastImeChangeQpc, 0);
                         lastSend = QpcNow();
                         SendVk(CharToVk(keys[k]));
+                        physicalKeys++;
                         if (k + 1 < keys.Length && burstIntervalMs > 0)
                         {
                             Thread.Sleep(burstIntervalMs);
@@ -470,6 +482,7 @@ namespace LlmImeBench
 
                     if (lastSend > 0 && WaitFor(() => Volatile.Read(ref _lastImeChangeQpc) > lastSend, 2000))
                     {
+                        completedKeys++;
                         tBurstTail.Add(QpcDiffMs(lastSend, Volatile.Read(ref _lastImeChangeQpc)));
                     }
 
@@ -484,12 +497,21 @@ namespace LlmImeBench
                 if (hostHwnd != IntPtr.Zero) Native.DestroyWindow(hostHwnd);
             }
 
+            string escapedKeys = keys.Replace("\\", "\\\\").Replace("\"", "\\\"");
             string json = "{" +
-                "\"keys\":\"" + keys + "\"," +
+                "\"keys\":\"" + escapedKeys + "\"," +
                 "\"rounds\":" + rounds + "," +
                 "\"intervalMs\":" + intervalMs + "," +
                 "\"burstIntervalMs\":" + burstIntervalMs + "," +
                 "\"measureDwm\":" + (measureDwm ? "true" : "false") + "," +
+                "\"physicalKeys\":" + physicalKeys + "," +
+                "\"completedKeys\":" + completedKeys + "," +
+                "\"cancelledKeys\":" + cancelledKeys + "," +
+                "\"commits\":" + commits + "," +
+                "\"chars\":" + chars + "," +
+                "\"candP50\":" + Percentile(tCandidateReady, 50).ToString("F2", CultureInfo.InvariantCulture) + "," +
+                "\"candP95\":" + Percentile(tCandidateReady, 95).ToString("F2", CultureInfo.InvariantCulture) + "," +
+                "\"candP99\":" + Percentile(tCandidateReady, 99).ToString("F2", CultureInfo.InvariantCulture) + "," +
                 BuildSummary("t_preedit", tPreedit) + "," +
                 BuildSummary("t_candidate_ready", tCandidateReady) + "," +
                 BuildSummary("t_presented", tPresented) + "," +

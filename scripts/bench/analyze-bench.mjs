@@ -135,15 +135,22 @@ function summarizeDomain(domainSpec, tStartMs, tEndMs, durationSec) {
   const idleDriftRatio = computeIdleDriftRatio(preMedianW, postMedianW);
   const activeFiltered = filterWindowSamples(domainSpec.activeSamples || [], tStartMs, tEndMs);
   const activeEnergyJ = trapezoidalEnergyJ(activeFiltered);
-  const effDurationSec =
-    durationSec > 0
-      ? durationSec
-      : activeFiltered.length >= 2
-        ? Math.max(
-            0,
-            (activeFiltered[activeFiltered.length - 1].tMs - activeFiltered[0].tMs) / 1000,
-          )
-        : 0;
+  let effDurationSec = durationSec > 0 ? durationSec : 0;
+  if (effDurationSec === 0 && activeFiltered.length >= 2) {
+    const timesSec = activeFiltered
+      .map((s) =>
+        typeof s.tSec === "number" && Number.isFinite(s.tSec)
+          ? s.tSec
+          : typeof s.tMs === "number" && Number.isFinite(s.tMs)
+            ? s.tMs / 1000
+            : NaN,
+      )
+      .filter((t) => Number.isFinite(t))
+      .sort((a, b) => a - b);
+    if (timesSec.length >= 2) {
+      effDurationSec = Math.max(0, timesSec[timesSec.length - 1] - timesSec[0]);
+    }
+  }
   const netEnergyJ = Math.max(0, activeEnergyJ - idleBaselineW * effDurationSec);
   return {
     preIdleMedianW: preMedianW,
