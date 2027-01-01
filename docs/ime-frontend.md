@@ -1,6 +1,8 @@
 # LLM IME 原生 Windows 前端：架构与实施路线图
 
-> 阶段：M0–M8 前端功能与发布工程完成。前端是仓库唯一的产品前端（原生 TSF，`apps/ime`）。发布与实机验收见 [ime-compatibility.md](ime-compatibility.md) 和 [ime-verification.md](ime-verification.md)。
+> **状态更新（2026-12-31）**：M0–M8 TSF 架构已用 Rust 完整重写至 `apps/ime-rs` + `crates/llm-ime-{fe-core,win}`，并切流为纯 `LIM2` 二进制协议（含 Electron/Chromium 候选框焦点跟随修复与 `DllMain` 非导出转发）。`apps/ime` 保留作为 C++ 对照基线；设计详见 [2026-12-31-rust-rewrite-design.md](superpowers/specs/2026-12-31-rust-rewrite-design.md)。
+
+> 阶段：M0–M8 前端功能与发布工程完成。发布与实机验收见 [ime-compatibility.md](ime-compatibility.md) 和 [ime-verification.md](ime-verification.md)。
 >
 > 安全边界：自动化验证不安装或启用输入法，不改当前用户的键盘布局，不做真实打字/GUI 自动化。只有用户显式执行安装命令后才会改变系统；Windows 设置中的列表识别与各应用真实打字仍需测试账户或 VM 验证。
 

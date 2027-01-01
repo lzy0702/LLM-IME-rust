@@ -71,18 +71,7 @@ export function AppShell() {
       </main>
       <footer className="border-t bg-background/60">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-3 px-4 py-5 text-sm text-muted-foreground sm:flex-row">
-          <p>
-            由{" "}
-            <a
-              href="https://github.com/Deali-Axy"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-foreground underline-offset-4 hover:underline"
-            >
-              曦远 (DealiAxy)
-            </a>{" "}
-            用 ❤️ 构建
-          </p>
+          <p>LLM-IME · 本地大语言模型拼音输入法</p>
           <a
             href="https://github.com/lzy0702/LLM-IME-rust"
             target="_blank"

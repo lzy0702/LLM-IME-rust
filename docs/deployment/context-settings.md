@@ -1,5 +1,7 @@
 # 上下文长度与槽数设置记录（contextSize / contextSlots）
 
+> **Rust 二期更新（2026-12-31）**：下方为原 C++ 基线（`contextSlots` 固定为 1）的 M14 记录。当前 Rust 后端（`apps/backend-rs` + `crates/llm-ime-llama`）已启用统一 KV 池与多槽焦点上下文，`contextSlots` 默认值为 **`4`**（范围 `1–8`），且 Web 管理页 `/admin` 已开放编辑（重启生效）。
+
 - 任务：M14 context-retention-settings（Tower worktree `wt-14`，分支 `feat/context-retention-settings`，base `90fd189`）
 - 记录时间：2026-12-13 15:10 北京时间（UTC+8）；下文所有时间均为北京时间
 - 状态：设置 ✓ 校验 ✓ 测试绿（settings_test / context_test / 全目标构建）；未触碰 live 后端、模型与 assets

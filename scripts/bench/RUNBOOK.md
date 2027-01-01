@@ -5,7 +5,7 @@ This runbook documents how to run the benchmark suite in `scripts/bench/` on a l
 | Group | Frontend (`LlmIme.dll`) | Backend (`llm_ime_backend.exe`) | Protocol | Devices |
 | --- | --- | --- | --- | --- |
 | **C++ baseline** | `apps/ime` | `apps/backend-cpp` | `lim1` | `cpu`, `igpu` (OpenVINO), `dgpu` (CUDA) |
-| **Phase 1 mixed** | `apps/ime-rs` | `apps/backend-cpp` | `lim1` | `cpu` |
+| **Phase 1 mixed** *(historical, removed in Stage 2.5)* | `apps/ime-rs` | `apps/backend-cpp` | `lim1` | `cpu` |
 | **Phase 2 pure Rust** | `apps/ime-rs` | `apps/backend-rs` | `lim2` | `cpu`, `igpu` (Vulkan), `dgpu` (CUDA/Vulkan) |
 
 All three layers are strictly **black-box** and require **zero** modifications to Release binaries.
@@ -92,6 +92,15 @@ Scenarios:
 - `paced-150ms`: steady typing (~400 keys/min)
 - `burst-70ms`: fast burst (~850 keys/min) sending in-band `CancelGeneration` on `lim2`
 - `max-throughput`: zero-delay sequential queries to maximize power SNR
+
+### macOS Apple Silicon (`feat/macos-arm64`, UDS `--protocol lim2`)
+```bash
+node scripts/bench/keystroke-pipe-bench.mjs \
+  --pipe "$HOME/Library/Application Support/llm-ime/runtime/lim2.sock" \
+  --protocol lim2 \
+  --scenario burst-70ms \
+  --rounds 3
+```
 
 ---
 
