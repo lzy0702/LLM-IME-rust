@@ -386,8 +386,8 @@ final class LlmImeController: IMKInputController {
     }
 
     @objc func resetCurrentSessionContext(_ sender: Any?) {
+        let activeClient = lastClient ?? client()
         if hasMarkedText {
-            let activeClient = lastClient ?? client()
             activeClient?.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
@@ -395,6 +395,10 @@ final class LlmImeController: IMKInputController {
             )
             hasMarkedText = false
         }
+        if currentSessionId.isEmpty {
+            currentSessionId = resolveFocusSessionId(client: activeClient)
+        }
+        RustBridge.shared.ensureActive(controller: self, sessionId: currentSessionId)
         RustBridge.shared.resetSession()
         CandidatePanel.shared.hide()
     }

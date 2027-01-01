@@ -584,9 +584,7 @@ impl InferenceEngine for MockInferenceEngine {
         for kv in &mut self.seq_kv {
             kv.clear();
         }
-        for p in &mut self.seq_n_past {
-            *p = 0;
-        }
+        self.seq_n_past.fill(0);
     }
 
     fn seq_rm(&mut self, p0: KvPos, p1: KvPos) {

@@ -288,6 +288,16 @@ impl ConnState {
         }
     }
 
+    fn clear_in_flight_up_to(&self, session_id: &str, up_to_wire_gen: u64) {
+        let mut guard = match self.in_flight.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if matches!(guard.as_ref(), Some((sid, g)) if sid == session_id && *g <= up_to_wire_gen) {
+            *guard = None;
+        }
+    }
+
     fn take_in_flight(&self) -> Option<(String, u64)> {
         let mut guard = match self.in_flight.lock() {
             Ok(g) => g,
@@ -795,7 +805,7 @@ fn run_worker_loop(
                     } => {
                         let sid = normalize_session_id(&session_id);
                         let wire_gen = mapper.to_wire(up_to_generation);
-                        conn.clear_in_flight_if_matches(&sid, wire_gen);
+                        conn.clear_in_flight_up_to(&sid, wire_gen);
                         let req_id = next_req_id;
                         next_req_id += 1;
                         conn.insert_pending(

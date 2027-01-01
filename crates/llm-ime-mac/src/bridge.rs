@@ -404,7 +404,11 @@ impl LlmImeBridge {
         {
             let mut st = lock_unpoison(&self.shared.state);
             let matches = match (st.current_session_id.as_deref(), session_id) {
-                (Some(cur), Some(req)) => cur == req,
+                (Some(cur), Some(req)) => {
+                    let norm = req.trim();
+                    let norm = if norm.is_empty() { "default" } else { norm };
+                    cur == norm
+                }
                 (Some(_), None) => true,
                 (None, _) => false,
             };

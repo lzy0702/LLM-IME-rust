@@ -17,8 +17,6 @@ const LIB_SUBDIRS: &[&str] = &[
     "bin/Release",
     "Release",
     "bin",
-    "src",
-    "ggml/src",
     "lib",
     ".",
 ];

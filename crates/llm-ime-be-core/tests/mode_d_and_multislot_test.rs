@@ -507,9 +507,7 @@ impl InferenceEngine for MultiSlotTrieTestEngine {
         for s in &mut self.seqs {
             s.clear();
         }
-        for p in &mut self.slot_n_past {
-            *p = 0;
-        }
+        self.slot_n_past.fill(0);
     }
 
     fn seq_rm(&mut self, p0: KvPos, p1: KvPos) {
