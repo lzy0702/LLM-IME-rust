@@ -30,10 +30,12 @@ LLM-IME-rust/
 │   ├── llm-ime-proto/     纯安全 Rust：LIM2 + postcard 协议、设置/发现契约、模型目录
 │   ├── llm-ime-fe-core/   纯安全 Rust：UTF-8 按键状态机、符号/u/v 特殊输入、候选排版
 │   ├── llm-ime-win/       Windows TSF/COM 服务、D2D/DWrite 候选窗、UIA、全双工 LIM2 管道
+│   ├── llm-ime-mac/       macOS InputMethodKit C-ABI 桥接、按键映射、启动器与 UDS LIM2 客户端
 │   ├── llm-ime-be-core/   拼音/混输/双拼 DP、词典与单字索引、用户词库 v2、Mode D 重排
-│   └── llm-ime-llama/     llama.cpp 最小 C FFI 封装与两阶段设备初始化（Option A）
+│   └── llm-ime-llama/     llama.cpp 最小 C FFI 封装与两阶段设备初始化（Option A / Metal）
 ├── apps/
 │   ├── ime-rs/            Windows TSF DLL 薄壳（cdylib，仅导出 4 个 COM 入口）
+│   ├── ime-mac/           macOS Apple Silicon 原生 InputMethodKit 前端（Swift + Rust）
 │   ├── backend-rs/        Rust 后端（纯 LIM2 管道 + 内嵌 Axum HTTP 管理 API + 静态页）
 │   ├── web/               Web Dashboard（React 19 + Vite + TanStack Router）
 │   ├── server/assets/     共享运行时数据资产（dict / pinyin / charset）
@@ -44,6 +46,7 @@ LLM-IME-rust/
 │   └── ui/                共享 shadcn/ui 组件库
 ├── scripts/
 │   ├── build-*.ps1        Rust 前端/llama.cpp/后端/发布矩阵构建脚本（纯 ASCII）
+│   ├── mac/               macOS Metal llama.cpp 构建、LlmIme.app 打包与安装/卸载脚本
 │   ├── bench/             三层零侵入端到端延迟与能耗基准套件
 │   └── *.mjs              词库生成、模型下载与测试工具
 └── docs/                  架构设计、路线图、部署与评测文档
@@ -184,7 +187,10 @@ node --test scripts/bench/analyze-bench.test.mjs
 
 ### 5. macOS Apple Silicon（`feat/macos-arm64` 分支）
 
-Apple Silicon（M1–M4）macOS 适配当前在独立验证分支 `feat/macos-arm64` 上维护（`InputMethodKit` + Metal + UDS `LIM2` + 零 TCC 权限多槽焦点上下文），待真实 Mac 冒烟验证后合入 `main`。
+Apple Silicon（M1–M4）macOS 适配当前在独立验证分支 `feat/macos-arm64` 上维护（`InputMethodKit` + Metal + UDS `LIM2` + 零 TCC 权限多槽焦点上下文），待真实 Mac 冒烟验证后合入 `main`：
+
+- 安装与使用说明：[apps/ime-mac/README-MAC.md](apps/ime-mac/README-MAC.md)
+- 架构设计文档：[docs/superpowers/specs/2026-12-31-macos-arm64-design.md](docs/superpowers/specs/2026-12-31-macos-arm64-design.md)
 
 ## 配置参考
 
