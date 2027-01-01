@@ -22,9 +22,12 @@ pub use candidates::{
     CandidateEngine, RankedCandidate, SentenceCompleter, SentenceCompletion, dict_path_margin,
     promote_homophone, promote_homophone_with_options, sort_tiered, user_word_score,
 };
-pub use char_index::{CharEntry, CharIndex, char_score};
+pub use char_index::{CharEntry, CharIndex, char_score, char_score_with_fuzzy};
 pub use charset::CharsetConverter;
-pub use dict::{Dict, DictEntry, SentencePath, SyllableLattice, word_cost};
+pub use dict::{
+    Dict, DictEntry, FUZZY_SYLLABLE_COST_PENALTY, LatticePenalties, SentencePath, SyllableLattice,
+    word_cost,
+};
 pub use engine::{
     CancelToken, DeviceBackend, DeviceInfo, DeviceKind, InferenceEngine, KvPos,
     MockInferenceEngine, TokenId, TrieBatchSpec, TrieEvalNode, TrieNodeLogits, logsumexp_f32,

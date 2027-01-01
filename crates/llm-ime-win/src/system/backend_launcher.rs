@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use llm_ime_fe_core::{
-    LaunchAction, LaunchProbeInput, decide_launch_action, is_backend_image_name,
+    LAUNCH_COOLDOWN_FILENAME, LaunchAction, LaunchProbeInput, decide_launch_action,
+    is_backend_image_name, is_launch_cooldown_active, parse_launch_cooldown_ms,
 };
 use llm_ime_proto::{
     BackendLaunchConfig, MAX_DISCOVERY_BYTES, ServerDiscovery, admin_page_url_from_discovery,
@@ -14,6 +15,8 @@ use windows::Win32::Foundation::{
     WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessW,
@@ -97,12 +100,57 @@ fn read_discovery() -> Option<ServerDiscovery> {
     Some(parsed)
 }
 
+fn unix_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_cross_process_cooldown_ms(runtime_dir: &Path) -> Option<u64> {
+    let path = runtime_dir.join(LAUNCH_COOLDOWN_FILENAME);
+    let raw = fs::read_to_string(path).ok()?;
+    parse_launch_cooldown_ms(&raw)
+}
+
+fn write_cross_process_cooldown_ms(runtime_dir: &Path, now_ms: u64) {
+    if fs::create_dir_all(runtime_dir).is_err() {
+        return;
+    }
+    let path = runtime_dir.join(LAUNCH_COOLDOWN_FILENAME);
+    let _ = fs::write(path, now_ms.to_string());
+}
+
+fn dll_parent_launch_config_path() -> Option<std::path::PathBuf> {
+    let hinst = crate::dll_state::dll_instance();
+    if hinst.is_invalid() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(Some(hinst), &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let dll_path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    let frontend_dir = dll_path.parent()?;
+    let install_root = frontend_dir.parent()?;
+    Some(install_root.join("backend-launch.txt"))
+}
+
 fn load_launch_config() -> BackendLaunchConfig {
     let sid = current_process_session_id();
     let mut cfg = fs::read_to_string(backend_launch_config_path())
         .ok()
         .and_then(|contents| BackendLaunchConfig::parse_and_retarget(&contents, sid).ok())
         .unwrap_or_default();
+
+    if cfg.script_path.is_empty()
+        && let Some(fallback_path) = dll_parent_launch_config_path()
+        && let Ok(contents) = fs::read_to_string(fallback_path)
+        && let Ok(parsed) = BackendLaunchConfig::parse_and_retarget(&contents, sid)
+    {
+        cfg = parsed;
+    }
 
     if cfg.data_directory.is_empty() {
         cfg.data_directory = session_data_dir().to_string_lossy().into_owned();
@@ -123,6 +171,44 @@ fn load_launch_config() -> BackendLaunchConfig {
         cfg.working_directory = repo;
     }
     cfg
+}
+
+fn pid_in_session(pid: u32, my_sid: u32) -> bool {
+    let mut pid_sid = 0u32;
+    unsafe { ProcessIdToSessionId(pid, &mut pid_sid) }.is_ok() && pid_sid == my_sid
+}
+
+fn find_running_session_backend_pid() -> Option<u32> {
+    let my_sid = current_process_session_id()?;
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut pids = vec![0u32; 1024];
+    loop {
+        let mut bytes_returned = 0u32;
+        let buf_bytes = (pids.len() * std::mem::size_of::<u32>()) as u32;
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), buf_bytes, &mut bytes_returned) }.is_err() {
+            return None;
+        }
+        if bytes_returned < buf_bytes || pids.len() >= 65536 {
+            let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(pids.len());
+            pids.truncate(count);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+
+    for pid in pids {
+        if pid == 0 || pid == 4 || pid == self_pid {
+            continue;
+        }
+        if !pid_in_session(pid, my_sid) {
+            continue;
+        }
+        let (state, image) = query_process_state(pid);
+        if state == ProcessState::Alive && is_backend_image_name(&image) {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 fn query_process_state(pid: u32) -> (ProcessState, String) {
@@ -358,6 +444,26 @@ pub fn launch_backend_process() -> HRESULT {
         return S_OK;
     }
 
+    let runtime_dir = Path::new(&cfg.data_directory).join("runtime");
+    if action != LaunchAction::KillThenLaunch {
+        let now_ms = unix_epoch_ms();
+        if is_launch_cooldown_active(
+            read_cross_process_cooldown_ms(&runtime_dir),
+            now_ms,
+            LAUNCH_THROTTLE.as_millis() as u64,
+        ) {
+            write_diagnostic("backend event=launch-throttled scope=cross-process");
+            return S_OK;
+        }
+        if let Some(existing_pid) = find_running_session_backend_pid() {
+            write_diagnostic(&format!(
+                "backend event=launch-skipped reason=session-process-exists pid={existing_pid}"
+            ));
+            write_cross_process_cooldown_ms(&runtime_dir, now_ms);
+            return S_OK;
+        }
+    }
+
     let mut wait_pid = 0u32;
     if let Some(ref d) = discovery {
         match action {
@@ -382,6 +488,8 @@ pub fn launch_backend_process() -> HRESULT {
     if cfg.script_path.is_empty() || !Path::new(&cfg.script_path).is_file() {
         return ERROR_FILE_NOT_FOUND.to_hresult();
     }
+
+    write_cross_process_cooldown_ms(&runtime_dir, unix_epoch_ms());
 
     let host = format!(r"{}\System32\wscript.exe", system_root());
     let mut cmd_utf16: Vec<u16> = format!("\"{host}\" //B //Nologo \"{}\"", cfg.script_path)

@@ -233,6 +233,7 @@ Apple Silicon（M1–M4）macOS 适配当前在独立验证分支 `feat/macos-ar
 
 ### 相关文档
 
+- [CHANGELOG.md](CHANGELOG.md) — 版本变更日志
 - [docs/roadmap.md](docs/roadmap.md) — 当前开发状态与后续路线图
 - [docs/superpowers/specs/2026-12-31-rust-rewrite-design.md](docs/superpowers/specs/2026-12-31-rust-rewrite-design.md) — Rust 全量重写架构设计
 - [docs/superpowers/specs/2026-12-31-e2e-latency-energy-bench.md](docs/superpowers/specs/2026-12-31-e2e-latency-energy-bench.md) — 端到端延迟与能耗评测设计

@@ -10,8 +10,10 @@ use crate::user_lexicon::UserLexicon;
 
 const WORD_PENALTY: f64 = 9.3;
 const UNKNOWN_FREQ: f64 = 100.0;
+pub const FUZZY_SYLLABLE_COST_PENALTY: f64 = 3.0;
 
 pub type SyllableLattice = Vec<IndexSet<String>>;
+pub type LatticePenalties = Vec<HashMap<String, f64>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DictEntry {
@@ -88,10 +90,28 @@ fn syllables_at<'a>(
     }
 }
 
+fn entry_lattice_penalty(
+    entry: &DictEntry,
+    pos: usize,
+    penalties: Option<&[HashMap<String, f64>]>,
+) -> f64 {
+    let Some(pen) = penalties else {
+        return 0.0;
+    };
+    let mut sum = 0.0;
+    for k in 0..entry.syllables.len() {
+        if let Some(p) = pen.get(pos + k).and_then(|m| m.get(&entry.syllables[k])) {
+            sum += *p;
+        }
+    }
+    sum
+}
+
 /// Static phrase/character dictionary loaded from `ms_dict.tsv`.
 pub struct Dict {
     by_first: HashMap<String, Vec<DictEntry>>,
     char_freq: HashMap<String, f64>,
+    char_reading_freq: HashMap<String, HashMap<String, f64>>,
     pair_cache: Mutex<HashMap<String, HashMap<String, f64>>>,
     syllable_cache: Mutex<HashMap<String, f64>>,
     word_set: OnceLock<HashSet<String>>,
@@ -102,6 +122,7 @@ impl std::fmt::Debug for Dict {
         f.debug_struct("Dict")
             .field("size", &self.size())
             .field("char_freq_len", &self.char_freq.len())
+            .field("char_reading_freq_len", &self.char_reading_freq.len())
             .field("word_set_built", &self.word_set.get().is_some())
             .finish()
     }
@@ -112,6 +133,7 @@ impl Dict {
         Self {
             by_first: HashMap::new(),
             char_freq: HashMap::new(),
+            char_reading_freq: HashMap::new(),
             pair_cache: Mutex::new(HashMap::new()),
             syllable_cache: Mutex::new(HashMap::new()),
             word_set: OnceLock::new(),
@@ -127,6 +149,7 @@ impl Dict {
     pub fn from_tsv(content: &str) -> Self {
         let mut by_first: HashMap<String, Vec<DictEntry>> = HashMap::new();
         let mut char_freq: HashMap<String, f64> = HashMap::new();
+        let mut char_reading_freq: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
         for raw in content.lines() {
             let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -163,6 +186,16 @@ impl Dict {
                 if freq > *slot {
                     *slot = freq;
                 }
+                if syllables.len() == 1 {
+                    let rslot = char_reading_freq
+                        .entry(word.to_string())
+                        .or_default()
+                        .entry(syllables[0].clone())
+                        .or_insert(0.0);
+                    if freq > *rslot {
+                        *rslot = freq;
+                    }
+                }
             }
             let first = syllables[0].clone();
             let entry = DictEntry {
@@ -177,6 +210,7 @@ impl Dict {
         Self {
             by_first,
             char_freq,
+            char_reading_freq,
             pair_cache: Mutex::new(HashMap::new()),
             syllable_cache: Mutex::new(HashMap::new()),
             word_set: OnceLock::new(),
@@ -193,6 +227,49 @@ impl Dict {
 
     pub fn char_frequency(&self, ch: &str) -> f64 {
         self.char_freq.get(ch).copied().unwrap_or(0.0)
+    }
+
+    pub fn char_reading_frequency(&self, ch: &str, py: &str) -> Option<f64> {
+        self.char_reading_freq
+            .get(ch)
+            .and_then(|m| m.get(py))
+            .copied()
+    }
+
+    /// Defense-in-depth runtime scaling for legacy unscaled `ms_dict.tsv` files:
+    /// clamps single-character `(ch, py)` frequencies down to the `8105.dict.yaml`
+    /// reading ratio when a polyphone reading was emitted with the full character frequency.
+    pub fn reweight_polyphones_from_char_index(&mut self, ci: &crate::char_index::CharIndex) {
+        let mut changed = false;
+        for entries in self.by_first.values_mut() {
+            for entry in entries.iter_mut() {
+                if entry.syllables.len() != 1 || entry.word.chars().count() != 1 || entry.freq <= 0.0
+                {
+                    continue;
+                }
+                let base = self
+                    .char_freq
+                    .get(&entry.word)
+                    .copied()
+                    .unwrap_or(entry.freq);
+                let py = &entry.syllables[0];
+                if let Some(scaled) = ci.scale_reading_freq(&entry.word, py, base)
+                    && scaled < entry.freq
+                {
+                    entry.freq = scaled;
+                    entry.cost = word_cost(scaled);
+                    self.char_reading_freq
+                        .entry(entry.word.clone())
+                        .or_default()
+                        .insert(py.clone(), scaled);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let mut cache = self.syllable_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.clear();
+        }
     }
 
     /// Lock-free thread-safe lazy check for whether `word` exists in the static dictionary.
@@ -216,6 +293,17 @@ impl Dict {
         lattice: Option<&SyllableLattice>,
         overlay: Option<&UserLexicon>,
     ) -> Vec<DictEntry> {
+        self.lookup_words_weighted(syll, max_results, lattice, None, overlay)
+    }
+
+    pub fn lookup_words_weighted(
+        &self,
+        syll: &[String],
+        max_results: usize,
+        lattice: Option<&SyllableLattice>,
+        penalties: Option<&[HashMap<String, f64>]>,
+        overlay: Option<&UserLexicon>,
+    ) -> Vec<DictEntry> {
         if syll.is_empty() || max_results == 0 {
             return Vec::new();
         }
@@ -235,7 +323,8 @@ impl Dict {
             }
         }
         let effective_cost = |entry: &DictEntry| {
-            entry.cost - UserLexicon::overlay_delta(overlay, &entry.word)
+            entry.cost + entry_lattice_penalty(entry, 0, penalties)
+                - UserLexicon::overlay_delta(overlay, &entry.word)
         };
         hits.sort_by(|a, b| {
             effective_cost(a)
@@ -251,6 +340,17 @@ impl Dict {
         syll: &[String],
         k: usize,
         lattice: Option<&SyllableLattice>,
+        overlay: Option<&UserLexicon>,
+    ) -> Vec<SentencePath> {
+        self.segment_sentence_k_weighted(syll, k, lattice, None, overlay)
+    }
+
+    pub fn segment_sentence_k_weighted(
+        &self,
+        syll: &[String],
+        k: usize,
+        lattice: Option<&SyllableLattice>,
+        penalties: Option<&[HashMap<String, f64>]>,
         overlay: Option<&UserLexicon>,
     ) -> Vec<SentencePath> {
         let n = syll.len();
@@ -291,9 +391,10 @@ impl Dict {
                         }
                         let to = i + entry.syllables.len();
                         let delta = UserLexicon::overlay_delta(overlay, &entry.word);
+                        let lat_pen = entry_lattice_penalty(entry, i, penalties);
                         let idx = pool.len();
                         pool.push(Node {
-                            cost: base_cost + entry.cost - delta,
+                            cost: base_cost + entry.cost + lat_pen - delta,
                             prev: Some(ni),
                             entry: Some(entry),
                         });

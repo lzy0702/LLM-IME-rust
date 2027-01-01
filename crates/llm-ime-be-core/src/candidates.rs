@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexSet;
 
-use crate::char_index::{CharIndex, char_score};
-use crate::dict::{Dict, SyllableLattice};
+use crate::char_index::{CharIndex, char_score_with_fuzzy};
+use crate::dict::{Dict, FUZZY_SYLLABLE_COST_PENALTY, LatticePenalties, SyllableLattice};
 use crate::model_index::{ModelIndex, ModelMatch};
 use crate::pinyin::{
     PinyinOptions, PinyinSegmentation, ScoreCallbacks, SegmentationKind, ZiIndAndKey, ZiIndL,
@@ -67,6 +67,64 @@ fn primary_inds(groups: &ZiIndL, from: usize) -> Vec<String> {
 
 fn join_str(items: &[String], sep: &str) -> String {
     items.join(sep)
+}
+
+fn build_lattice_with_penalties(
+    groups: &ZiIndL,
+) -> (Option<SyllableLattice>, Option<LatticePenalties>) {
+    let mut alt_sets: SyllableLattice = Vec::with_capacity(groups.len());
+    let mut penalty_maps: LatticePenalties = Vec::with_capacity(groups.len());
+    let mut has_alt = false;
+    let mut has_penalty = false;
+    for group in groups {
+        let mut set = IndexSet::new();
+        let mut exact_inds: HashSet<&str> = HashSet::new();
+        for v in group {
+            if !v.ind.is_empty() && !v.fuzzy {
+                exact_inds.insert(v.ind.as_str());
+            }
+        }
+        let mut pmap: HashMap<String, f64> = HashMap::new();
+        for v in group {
+            if !v.ind.is_empty() {
+                set.insert(v.ind.clone());
+                if v.fuzzy && !exact_inds.contains(v.ind.as_str()) {
+                    pmap.insert(v.ind.clone(), FUZZY_SYLLABLE_COST_PENALTY);
+                    has_penalty = true;
+                }
+            }
+        }
+        if set.len() > 1 {
+            has_alt = true;
+        }
+        alt_sets.push(set);
+        penalty_maps.push(pmap);
+    }
+    let lattice = if has_alt { Some(alt_sets) } else { None };
+    let penalties = if has_penalty {
+        Some(penalty_maps)
+    } else {
+        None
+    };
+    (lattice, penalties)
+}
+
+fn count_fuzzy_syllables(groups: &ZiIndL, syllables: &[String]) -> usize {
+    let len = groups.len().min(syllables.len());
+    let mut fuzzy = 0usize;
+    for i in 0..len {
+        let target = &syllables[i];
+        if target == "*" {
+            continue;
+        }
+        let exact_match = groups[i]
+            .iter()
+            .any(|v| !v.fuzzy && (v.ind == *target || v.ind == "*"));
+        if !exact_match {
+            fuzzy += 1;
+        }
+    }
+    fuzzy
 }
 
 fn tier(cand: &RankedCandidate, input_len: usize) -> u8 {
@@ -164,30 +222,23 @@ impl<'a> CandidateEngine<'a> {
         let full_preedit = join_preedit(&first_group_items);
         let full_keys: usize = primary.iter().map(|g| g[0].key.len()).sum();
 
-        // Syllable lattice for jianpin / half-pinyin (one key span -> multiple syllables).
-        let mut alt_sets: SyllableLattice = Vec::with_capacity(primary.len());
-        let mut has_alt = false;
-        for group in primary {
-            let mut set = IndexSet::new();
-            for v in group {
-                if !v.ind.is_empty() {
-                    set.insert(v.ind.clone());
-                }
-            }
-            if set.len() > 1 {
-                has_alt = true;
-            }
-            alt_sets.push(set);
-        }
-        let lattice = if has_alt { Some(&alt_sets) } else { None };
-        let lattice_words =
-            self.dict
-                .lookup_words(&base_syll, if lattice.is_some() { 16 } else { 8 }, lattice, lexicon);
+        // Syllable lattice for jianpin / half-pinyin / fuzzy (one key span -> multiple syllables).
+        let (lattice_owned, penalties_owned) = build_lattice_with_penalties(primary);
+        let lattice = lattice_owned.as_ref();
+        let penalties = penalties_owned.as_deref();
+        let lattice_words = self.dict.lookup_words_weighted(
+            &base_syll,
+            if lattice.is_some() { 16 } else { 8 },
+            lattice,
+            penalties,
+            lexicon,
+        );
 
         struct SentenceCand {
             word: String,
             syllables: Vec<String>,
             cost: f64,
+            fuzzy_count: usize,
         }
         let mut sentence_cands: Vec<SentenceCand> = Vec::new();
         let best_path = self.dict.segment_sentence_k(&base_syll, 1, None, lexicon);
@@ -196,15 +247,19 @@ impl<'a> CandidateEngine<'a> {
                 word: p0.words.concat(),
                 syllables: p0.syllables.clone(),
                 cost: p0.cost,
+                fuzzy_count: 0,
             });
         }
         if lattice.is_some() {
             for entry in &lattice_words {
                 if entry.syllables.len() == input_len {
+                    let fc = count_fuzzy_syllables(primary, &entry.syllables);
                     sentence_cands.push(SentenceCand {
                         word: entry.word.clone(),
                         syllables: entry.syllables.clone(),
-                        cost: entry.cost - UserLexicon::overlay_delta(lexicon, &entry.word),
+                        cost: entry.cost + fc as f64 * FUZZY_SYLLABLE_COST_PENALTY
+                            - UserLexicon::overlay_delta(lexicon, &entry.word),
+                        fuzzy_count: fc,
                     });
                     break;
                 }
@@ -250,6 +305,7 @@ impl<'a> CandidateEngine<'a> {
                     word: p0.words.concat(),
                     syllables: p0.syllables.clone(),
                     cost: p0.cost,
+                    fuzzy_count: 0,
                 });
             }
         }
@@ -263,6 +319,9 @@ impl<'a> CandidateEngine<'a> {
             }
         }
         for (rank, sc) in ordered.iter().enumerate() {
+            if rank > 0 && sc.fuzzy_count > 0 {
+                continue;
+            }
             c.push(RankedCandidate {
                 word: sc.word.clone(),
                 score: 0.99 - rank as f64 * 0.005,
@@ -289,7 +348,13 @@ impl<'a> CandidateEngine<'a> {
                 format!("{} ", join_preedit(&cover))
             };
             let delta = UserLexicon::overlay_delta(lexicon, &entry.word);
-            let score = 0.6 + 0.35 * ((1.0 + entry.freq).log10() + delta).div_euclid_or_clamp();
+            let norm = ((1.0 + entry.freq).log10() + delta).div_euclid_or_clamp();
+            let fc = count_fuzzy_syllables(primary, &entry.syllables);
+            let score = if fc == 0 {
+                0.6 + 0.35 * norm
+            } else {
+                (0.20 + 0.35 * norm - 0.05 * ((fc - 1).min(3) as f64)).max(0.05)
+            };
             c.push(RankedCandidate {
                 word: entry.word.clone(),
                 score,
@@ -393,10 +458,14 @@ impl<'a> CandidateEngine<'a> {
                 } else {
                     format!("{} ", join_preedit(&cover))
                 };
+                let fc = count_fuzzy_syllables(primary, &m.pinyin);
                 let score = if m.pinyin.len() == 1 {
-                    self.ci.zi_score(&m.text)
-                } else {
+                    self.ci
+                        .zi_score_for_reading_fuzzy(&m.text, &m.pinyin[0], fc > 0)
+                } else if fc == 0 {
                     m.prob
+                } else {
+                    (m.prob * 0.5).min(0.55)
                 };
                 c.push(RankedCandidate {
                     word: m.text.clone(),
@@ -413,8 +482,12 @@ impl<'a> CandidateEngine<'a> {
 
         // Single-character candidates from the full reading index.
         let first_group = &primary[0];
-        let whole_syllable =
-            input_len == 1 && first_group.iter().all(|v| v.ind == v.key);
+        let whole_syllable = input_len == 1
+            && first_group.iter().any(|v| !v.fuzzy)
+            && first_group
+                .iter()
+                .filter(|v| !v.fuzzy)
+                .all(|v| v.ind == v.key);
         let per_syllable = if whole_syllable {
             usize::MAX
         } else if first_group.len() == 1 {
@@ -444,7 +517,7 @@ impl<'a> CandidateEngine<'a> {
                 };
                 c.push(RankedCandidate {
                     word: entry.ch.clone(),
-                    score: char_score(entry.freq, entry.group),
+                    score: char_score_with_fuzzy(entry.freq, entry.group, py.fuzzy),
                     pinyin: vec![py.ind.clone()],
                     remain_keys: rest_inds.clone(),
                     preedit,
@@ -467,17 +540,31 @@ impl<'a> CandidateEngine<'a> {
                 }
                 let mut matched: Vec<ZiIndAndKey> = Vec::with_capacity(hit.readings.len());
                 let mut ok = true;
+                let mut fuzzy_hits = 0usize;
                 for (i, readings_at_i) in hit.readings.iter().enumerate() {
-                    let mut found = None;
-                    'outer: for reading in readings_at_i {
+                    let mut found: Option<ZiIndAndKey> = None;
+                    'exact: for reading in readings_at_i {
                         for x in &primary[i] {
-                            if x.ind == *reading {
+                            if !x.fuzzy && x.ind == *reading {
                                 found = Some(x.clone());
-                                break 'outer;
+                                break 'exact;
+                            }
+                        }
+                    }
+                    if found.is_none() {
+                        'fuzzy: for reading in readings_at_i {
+                            for x in &primary[i] {
+                                if x.fuzzy && x.ind == *reading {
+                                    found = Some(x.clone());
+                                    break 'fuzzy;
+                                }
                             }
                         }
                     }
                     if let Some(m) = found {
+                        if m.fuzzy {
+                            fuzzy_hits += 1;
+                        }
                         matched.push(m);
                     } else {
                         ok = false;
@@ -494,9 +581,20 @@ impl<'a> CandidateEngine<'a> {
                 } else {
                     format!("{} ", join_preedit(&matched))
                 };
+                let raw_score = user_word_score(hit.count, static_word, v2);
+                let score = if fuzzy_hits > 0 {
+                    if matched.len() == 1 {
+                        self.ci
+                            .zi_score_for_reading_fuzzy(hit.word, &matched[0].ind, true)
+                    } else {
+                        raw_score.min(0.55)
+                    }
+                } else {
+                    raw_score
+                };
                 c.push(RankedCandidate {
                     word: hit.word.to_string(),
-                    score: user_word_score(hit.count, static_word, v2),
+                    score,
                     pinyin: matched.iter().map(|g| g.ind.clone()).collect(),
                     remain_keys: rmpy,
                     preedit,
@@ -512,7 +610,15 @@ impl<'a> CandidateEngine<'a> {
                     } else {
                         true
                     };
-                    cand.score = cand.score.max(user_word_score(count, static_word, v2));
+                    let fc = count_fuzzy_syllables(primary, &cand.pinyin);
+                    let floor = user_word_score(count, static_word, v2);
+                    if fc > 0 {
+                        if cand.pinyin.len() > 1 {
+                            cand.score = cand.score.max(floor.min(0.55));
+                        }
+                    } else {
+                        cand.score = cand.score.max(floor);
+                    }
                 }
             }
         }

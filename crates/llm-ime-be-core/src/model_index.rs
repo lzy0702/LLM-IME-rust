@@ -23,26 +23,40 @@ pub struct ModelIndex {
     token_prior: HashMap<TokenId, f64>,
 }
 
-fn ziid_in_ziid(input: &ZiIndL, token_py: &[Vec<String>]) -> Option<Vec<String>> {
+fn ziid_in_ziid(input: &ZiIndL, token_py: &[Vec<String>]) -> Option<(Vec<String>, usize)> {
     if input.len() < token_py.len() {
         return None;
     }
     let mut matched = Vec::with_capacity(token_py.len());
+    let mut fuzzy_count = 0usize;
     for (i, readings) in token_py.iter().enumerate() {
         let input_group = &input[i];
-        let mut found = None;
-        'outer: for reading in readings {
+        let mut found: Option<(String, bool)> = None;
+        'exact: for reading in readings {
             for x in input_group {
-                if x.ind == *reading || x.ind == "*" {
-                    found = Some(x.ind.clone());
-                    break 'outer;
+                if !x.fuzzy && (x.ind == *reading || x.ind == "*") {
+                    found = Some((x.ind.clone(), false));
+                    break 'exact;
                 }
             }
         }
-        let ind = found?;
+        if found.is_none() {
+            'fuzzy: for reading in readings {
+                for x in input_group {
+                    if x.fuzzy && x.ind == *reading {
+                        found = Some((x.ind.clone(), true));
+                        break 'fuzzy;
+                    }
+                }
+            }
+        }
+        let (ind, is_fuzzy) = found?;
+        if is_fuzzy {
+            fuzzy_count += 1;
+        }
         matched.push(ind);
     }
-    Some(matched)
+    Some((matched, fuzzy_count))
 }
 
 impl ModelIndex {
@@ -177,7 +191,7 @@ impl ModelIndex {
             }
         }
 
-        let mut result: Vec<ModelMatch> = Vec::new();
+        let mut result: Vec<(ModelMatch, usize)> = Vec::new();
         let mut score_sum = 0.0_f64;
 
         for token in candidate_tokens {
@@ -201,7 +215,7 @@ impl ModelIndex {
             let Some(token_py) = self.token_pinyin.get(&token) else {
                 continue;
             };
-            let Some(matched) = ziid_in_ziid(groups, token_py) else {
+            let Some((matched, fuzzy_count)) = ziid_in_ziid(groups, token_py) else {
                 continue;
             };
             if matched.is_empty() {
@@ -213,33 +227,42 @@ impl ModelIndex {
             }
             let prob = probs[idx] as f64;
             score_sum += prob;
-            result.push(ModelMatch {
-                token,
-                text: text.clone(),
-                prob,
-                pinyin: matched,
-            });
+            result.push((
+                ModelMatch {
+                    token,
+                    text: text.clone(),
+                    prob,
+                    pinyin: matched,
+                },
+                fuzzy_count,
+            ));
         }
 
         if score_sum > 0.0 {
-            for m in &mut result {
+            for (m, _) in &mut result {
                 m.prob /= score_sum;
             }
         }
 
-        result.sort_by(|a, b| {
-            b.prob
-                .total_cmp(&a.prob)
+        result.sort_by(|(a, fa), (b, fb)| {
+            (*fa > 0)
+                .cmp(&(*fb > 0))
+                .then_with(|| fa.cmp(fb))
+                .then_with(|| b.prob.total_cmp(&a.prob))
                 .then_with(|| a.token.cmp(&b.token))
         });
 
         // Long-word-first promotion: since `result` is already sorted by
-        // (prob desc, token_id asc), strict `>` selects the highest-prob
+        // (exact-before-fuzzy, prob desc, token_id asc), strict `>` selects the highest-prob
         // (and lowest token_id on tie) among the longest matches.
-        if !result.is_empty() && result[0].prob < 0.9 {
+        if !result.is_empty() && result[0].0.prob < 0.9 {
+            let allow_fuzzy_promo = result[0].1 > 0;
             let mut max_len = 0usize;
             let mut long_idx = 0usize;
-            for (i, m) in result.iter().enumerate() {
+            for (i, (m, fc)) in result.iter().enumerate() {
+                if !allow_fuzzy_promo && *fc > 0 {
+                    continue;
+                }
                 if m.pinyin.len() > max_len {
                     max_len = m.pinyin.len();
                     long_idx = i;
@@ -252,6 +275,6 @@ impl ModelIndex {
         }
 
         result.truncate(max_results);
-        result
+        result.into_iter().map(|(m, _)| m).collect()
     }
 }

@@ -100,8 +100,9 @@ impl LinguisticAssets {
     }
 
     pub fn load(assets_dir: &Path) -> Result<Self, BeError> {
-        let dict = Dict::load(&assets_dir.join("dict").join("ms_dict.tsv"))?;
-        let char_index = CharIndex::load(&assets_dir.join("pinyin"))?;
+        let mut dict = Dict::load(&assets_dir.join("dict").join("ms_dict.tsv"))?;
+        let char_index = CharIndex::load_with_dict(&assets_dir.join("pinyin"), &dict)?;
+        dict.reweight_polyphones_from_char_index(&char_index);
         let charset = CharsetConverter::load(assets_dir).unwrap_or_else(|_| CharsetConverter::empty());
         let english = EnglishLexicon::load(&assets_dir.join("dict").join("en_words.txt"))
             .unwrap_or_else(|_| EnglishLexicon::empty());
