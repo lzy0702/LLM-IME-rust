@@ -164,3 +164,11 @@ Any run flagged `NOISY` exceeded the 15% idle drift guard and should be re-run w
 ```bash
 node --test scripts/bench/analyze-bench.test.mjs
 ```
+
+---
+
+## 8. Published Benchmark Results
+
+- **2027-01-01 — Phase 2 vs Phase 2B (`MiniCPM5-1B-Q4_K_M.gguf`, CPU / Vulkan iGPU / CUDA dGPU)**
+  - Report: [`docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5.md`](../../docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5.md)
+  - Sanitized summary JSON: [`docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5-summary.json`](../../docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5-summary.json)
