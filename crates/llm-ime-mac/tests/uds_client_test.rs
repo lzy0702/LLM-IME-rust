@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use llm_ime_mac::{UdsClientHandle, UdsWorkerEvent, WireGenMapper};
+use llm_ime_mac::{
+    MacCommandQueue, MacWorkerCommand, UdsClientHandle, UdsWorkerEvent, WireGenMapper,
+};
 use llm_ime_proto::{
     ClientFrame, ClientMsg, FrontendSettings, LIM2_PROTO_VERSION, PunctStyle, ServerFrame,
     ServerPush, ServerResp, WireCandidate, decode_lim2_header, decode_lim2_payload,
@@ -400,6 +402,305 @@ fn uds_client_survives_frontend_restart_against_warm_server_watermark_and_cancel
     assert!(msgs.iter().any(|m| {
         matches!(m, RecordedMsg::Commit { session_id, text } if session_id == "com.apple.Terminal" && text == "你好")
     }));
+
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn command_queue_coalesces_only_adjacent_same_session_queries() {
+    let q = MacCommandQueue::new();
+    q.push(MacWorkerCommand::QueryCandidates {
+        session_id: "mac-100-w1".into(),
+        generation: 1,
+        raw_keys: "n".into(),
+        limit: 5,
+    });
+    q.push(MacWorkerCommand::QueryCandidates {
+        session_id: "mac-100-w1".into(),
+        generation: 2,
+        raw_keys: "ni".into(),
+        limit: 5,
+    });
+    // Barrier: Commit(w1) -> Hello(w2) -> Query(w2)
+    q.push(MacWorkerCommand::Commit {
+        session_id: "mac-100-w1".into(),
+        text: "你".into(),
+        is_new: true,
+        update: true,
+        learn: true,
+    });
+    q.push(MacWorkerCommand::Hello {
+        session_id: "mac-200-w2".into(),
+        warmup: false,
+    });
+    q.push(MacWorkerCommand::Hello {
+        session_id: "mac-200-w2".into(),
+        warmup: true,
+    });
+    q.push(MacWorkerCommand::QueryCandidates {
+        session_id: "mac-200-w2".into(),
+        generation: 3,
+        raw_keys: "ha".into(),
+        limit: 5,
+    });
+
+    match q.pop_timeout(Duration::from_millis(10)) {
+        Some(MacWorkerCommand::QueryCandidates {
+            session_id,
+            generation,
+            raw_keys,
+            ..
+        }) => {
+            assert_eq!(session_id, "mac-100-w1");
+            assert_eq!(generation, 2);
+            assert_eq!(raw_keys, "ni");
+        }
+        other => panic!("expected coalesced Query(w1, gen=2), got {other:?}"),
+    }
+    assert!(matches!(
+        q.pop_timeout(Duration::from_millis(10)),
+        Some(MacWorkerCommand::Commit { session_id, .. }) if session_id == "mac-100-w1"
+    ));
+    assert!(matches!(
+        q.pop_timeout(Duration::from_millis(10)),
+        Some(MacWorkerCommand::Hello { session_id, warmup: true }) if session_id == "mac-200-w2"
+    ));
+    assert!(matches!(
+        q.pop_timeout(Duration::from_millis(10)),
+        Some(MacWorkerCommand::QueryCandidates { session_id, generation: 3, .. }) if session_id == "mac-200-w2"
+    ));
+    assert!(q.is_empty());
+}
+
+#[test]
+fn uds_client_reconnect_preserves_desired_session_and_cancels_same_session_in_flight() {
+    let sock_path = unique_socket_path("reconn-cancel");
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+    let conn1_msgs: Arc<Mutex<Vec<RecordedMsg>>> = Arc::new(Mutex::new(Vec::new()));
+    let conn2_msgs: Arc<Mutex<Vec<RecordedMsg>>> = Arc::new(Mutex::new(Vec::new()));
+    let c1_srv = Arc::clone(&conn1_msgs);
+    let c2_srv = Arc::clone(&conn2_msgs);
+
+    let (drop_tx, drop_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        // Connection 1
+        let (mut stream1, _) = listener.accept().expect("accept conn1");
+        let _ = stream1.set_read_timeout(Some(Duration::from_secs(2)));
+        while let Ok(frame) = read_client_frame(&mut stream1) {
+            match frame.msg {
+                ClientMsg::Hello {
+                    session_id, warmup, ..
+                } => {
+                    c1_srv.lock().unwrap().push(RecordedMsg::Hello {
+                        session_id: session_id.clone(),
+                        warmup,
+                    });
+                    let _ = write_server_frame(
+                        &mut stream1,
+                        &ServerFrame::Response {
+                            req_id: frame.req_id,
+                            settings_epoch: 1,
+                            result: Ok(ServerResp::Welcome {
+                                proto_ver: LIM2_PROTO_VERSION,
+                                session_id: session_id.clone(),
+                                settings: FrontendSettings::default(),
+                            }),
+                        },
+                    );
+                    if session_id == "mac-200-w2" {
+                        let _ = drop_tx.send(());
+                        break;
+                    }
+                }
+                ClientMsg::QueryCandidates {
+                    session_id,
+                    generation,
+                    raw_keys,
+                    ..
+                } => {
+                    c1_srv.lock().unwrap().push(RecordedMsg::Query {
+                        session_id: session_id.clone(),
+                        generation,
+                        raw_keys: raw_keys.clone(),
+                    });
+                    if raw_keys == "hold" {
+                        // Do not reply yet so next same-session query triggers CancelGeneration.
+                        continue;
+                    }
+                    let _ = write_server_frame(
+                        &mut stream1,
+                        &ServerFrame::Response {
+                            req_id: frame.req_id,
+                            settings_epoch: 1,
+                            result: Ok(ServerResp::Candidates {
+                                generation,
+                                total: 1,
+                                items: vec![WireCandidate {
+                                    word: format!("ok:{raw_keys}"),
+                                    consumed_keys: raw_keys.len() as u16,
+                                }],
+                                punct_style: PunctStyle::Full,
+                            }),
+                        },
+                    );
+                }
+                ClientMsg::CancelGeneration {
+                    session_id,
+                    up_to_generation,
+                } => {
+                    c1_srv.lock().unwrap().push(RecordedMsg::Cancel {
+                        session_id,
+                        up_to_generation,
+                    });
+                    let _ = write_server_frame(
+                        &mut stream1,
+                        &ServerFrame::Response {
+                            req_id: frame.req_id,
+                            settings_epoch: 1,
+                            result: Ok(ServerResp::Ack),
+                        },
+                    );
+                }
+                ClientMsg::Commit {
+                    session_id, text, ..
+                } => {
+                    c1_srv.lock().unwrap().push(RecordedMsg::Commit {
+                        session_id,
+                        text: text.clone(),
+                    });
+                    let _ = write_server_frame(
+                        &mut stream1,
+                        &ServerFrame::Response {
+                            req_id: frame.req_id,
+                            settings_epoch: 1,
+                            result: Ok(ServerResp::Committed {
+                                committed_text: Some(text),
+                                punct_style: PunctStyle::Full,
+                            }),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        drop(stream1);
+
+        // Connection 2: must immediately receive Hello("mac-200-w2", warmup=true)
+        let (mut stream2, _) = listener.accept().expect("accept conn2");
+        let _ = stream2.set_read_timeout(Some(Duration::from_secs(2)));
+        if let Ok(ClientFrame {
+            req_id,
+            msg: ClientMsg::Hello {
+                session_id, warmup, ..
+            },
+        }) = read_client_frame(&mut stream2)
+        {
+            c2_srv.lock().unwrap().push(RecordedMsg::Hello {
+                session_id: session_id.clone(),
+                warmup,
+            });
+            let _ = write_server_frame(
+                &mut stream2,
+                &ServerFrame::Response {
+                    req_id,
+                    settings_epoch: 1,
+                    result: Ok(ServerResp::Welcome {
+                        proto_ver: LIM2_PROTO_VERSION,
+                        session_id,
+                        settings: FrontendSettings::default(),
+                    }),
+                },
+            );
+        }
+    });
+
+    let (tx, rx) = mpsc::channel::<UdsWorkerEvent>();
+    let mut client =
+        UdsClientHandle::spawn_with_epoch_ms(sock_path.clone(), 1_700_000_001_000, move |ev| {
+            let _ = tx.send(ev);
+        });
+
+    client.hello("mac-100-w1", true);
+    client.query_candidates("mac-100-w1", 1, "hold", 5);
+    thread::sleep(Duration::from_millis(20));
+    client.query_candidates("mac-100-w1", 2, "nihao", 5);
+
+    let mut got_gen2 = false;
+    for _ in 0..10 {
+        if let Ok(UdsWorkerEvent::Candidates {
+            session_id,
+            generation: 2,
+            ..
+        }) = rx.recv_timeout(Duration::from_secs(2))
+        {
+            assert_eq!(session_id, "mac-100-w1");
+            got_gen2 = true;
+            break;
+        }
+    }
+    assert!(got_gen2, "expected Candidates for gen=2");
+
+    client.commit("mac-100-w1", "你好", true, true, true);
+    client.hello("mac-200-w2", true);
+    drop_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("conn1 should switch to mac-200-w2 and close");
+
+    let mut got_reconnected = false;
+    for _ in 0..10 {
+        if matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(UdsWorkerEvent::Connected { ref session_id, .. }) if session_id == "mac-200-w2"
+        ) {
+            got_reconnected = true;
+            break;
+        }
+    }
+    assert!(
+        got_reconnected,
+        "reconnect must emit Connected for desired session mac-200-w2"
+    );
+
+    client.shutdown();
+    server.join().expect("server thread");
+
+    let c1 = conn1_msgs.lock().unwrap();
+    let hold_wire = c1
+        .iter()
+        .find_map(|m| match m {
+            RecordedMsg::Query {
+                session_id,
+                generation,
+                raw_keys,
+            } if session_id == "mac-100-w1" && raw_keys == "hold" => Some(*generation),
+            _ => None,
+        })
+        .expect("hold query recorded");
+    let cancel_idx = c1
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                RecordedMsg::Cancel { session_id, up_to_generation }
+                    if session_id == "mac-100-w1" && *up_to_generation == hold_wire
+            )
+        })
+        .expect("same-session CancelGeneration must preempt stale in-flight query");
+    let q2_idx = c1
+        .iter()
+        .position(|m| {
+            matches!(m, RecordedMsg::Query { session_id, raw_keys, .. } if session_id == "mac-100-w1" && raw_keys == "nihao")
+        })
+        .expect("gen=2 query recorded");
+    assert!(cancel_idx < q2_idx);
+
+    let c2 = conn2_msgs.lock().unwrap();
+    assert!(matches!(
+        c2.first(),
+        Some(RecordedMsg::Hello { session_id, warmup: true }) if session_id == "mac-200-w2"
+    ));
 
     let _ = std::fs::remove_file(&sock_path);
 }

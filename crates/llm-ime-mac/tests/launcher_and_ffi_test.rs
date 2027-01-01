@@ -18,8 +18,12 @@ use llm_ime_mac::{
     LlmImeCallbacks, LlmImeHandle, MAC_MOD_SHIFT, has_usable_gguf_no_env, llm_ime_activate_session,
     llm_ime_commit_candidate, llm_ime_compute_layout_json, llm_ime_create,
     llm_ime_deactivate_session, llm_ime_destroy, llm_ime_flush_composition, llm_ime_handle_key,
-    llm_ime_hit_test, llm_ime_get_state_json, llm_ime_string_free, llm_ime_take_commit_text,
-    llm_ime_turn_page, post_backend_restart_http,
+    llm_ime_hit_test, llm_ime_get_state_json, llm_ime_reset_session, llm_ime_string_free,
+    llm_ime_take_commit_text, llm_ime_turn_page, post_backend_restart_http,
+};
+use llm_ime_proto::{
+    ClientFrame, ClientMsg, FrontendSettings, LIM2_PROTO_VERSION, ServerFrame, ServerResp,
+    decode_lim2_header, decode_lim2_payload, encode_lim2_frame,
 };
 use serde_json::Value;
 
@@ -587,5 +591,127 @@ fn launcher_bundle_fallbacks_pipe_propagation_and_mid_session_respawn() {
     assert_eq!(spawn_count, 1, "cooldown must throttle repeated spawns");
 
     unsafe { llm_ime_destroy(handle) };
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deactivate_session_preserves_backend_slot_and_explicit_reset_clears_active_slot() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let root = make_temp_dir("keep-slot");
+    let data_dir = root.join("data");
+    let bundled_dir = root.join("bundled");
+    fs::create_dir_all(&bundled_dir).unwrap();
+    write_valid_gguf(&bundled_dir.join("test.gguf"));
+    let mut cfg = LauncherConfig::from_env_with(
+        |k| match k {
+            "LLM_IME_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+            _ => None,
+        },
+        None,
+    );
+    cfg.bundled_model_dir = Some(bundled_dir);
+    cfg.ignore_process_env = true;
+
+    let local_sock = cfg.resolve_socket_path();
+    if let Some(parent) = local_sock.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&local_sock);
+    let listener = UnixListener::bind(&local_sock).expect("bind local socket");
+    let recorded: Arc<Mutex<Vec<ClientMsg>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_srv = Arc::clone(&recorded);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept bridge client");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        loop {
+            let mut hdr = [0u8; 8];
+            if stream.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let Ok(len) = decode_lim2_header(hdr) else {
+                break;
+            };
+            let mut payload = vec![0u8; len];
+            if stream.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let Ok(frame): Result<ClientFrame, _> = decode_lim2_payload(&payload) else {
+                break;
+            };
+            let is_reset = matches!(frame.msg, ClientMsg::ResetSession { .. });
+            let resp = match &frame.msg {
+                ClientMsg::Hello { session_id, .. } => ServerResp::Welcome {
+                    proto_ver: LIM2_PROTO_VERSION,
+                    session_id: session_id.clone(),
+                    settings: FrontendSettings::default(),
+                },
+                _ => ServerResp::Ack,
+            };
+            rec_srv.lock().unwrap().push(frame.msg);
+            let encoded = encode_lim2_frame(&ServerFrame::Response {
+                req_id: frame.req_id,
+                settings_epoch: 1,
+                result: Ok(resp),
+            })
+            .expect("encode resp");
+            if stream.write_all(&encoded).is_err() || stream.flush().is_err() {
+                break;
+            }
+            if is_reset {
+                let _ = done_tx.send(());
+                break;
+            }
+        }
+    });
+
+    let handle = Box::into_raw(Box::new(LlmImeHandle {
+        bridge: LlmImeBridge::with_config(cfg, std::ptr::null_mut(), None, true),
+    }));
+
+    let w1 = CString::new("mac-100-w1").unwrap();
+    let w2 = CString::new("mac-200-w2").unwrap();
+    unsafe {
+        llm_ime_activate_session(handle, w1.as_ptr(), 0);
+        llm_ime_deactivate_session(handle, w1.as_ptr());
+        llm_ime_activate_session(handle, w2.as_ptr(), 0);
+        llm_ime_deactivate_session(handle, w2.as_ptr());
+        llm_ime_activate_session(handle, w1.as_ptr(), 0);
+    }
+    thread::sleep(Duration::from_millis(80));
+    unsafe { llm_ime_reset_session(handle) };
+
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("server should receive explicit ResetSession");
+    unsafe { llm_ime_destroy(handle) };
+    server.join().expect("server join");
+
+    let msgs = recorded.lock().unwrap();
+    let reset_msgs: Vec<_> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            ClientMsg::ResetSession { session_id } => Some(session_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reset_msgs,
+        vec!["mac-100-w1"],
+        "deactivate_session must NEVER send ResetSession; only explicit reset_session may: {msgs:?}"
+    );
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        ClientMsg::Hello { session_id, .. } if session_id == "mac-100-w1"
+    )));
+    assert!(msgs.iter().any(|m| matches!(
+        m,
+        ClientMsg::Hello { session_id, .. } if session_id == "mac-200-w2"
+    )));
+
+    let _ = fs::remove_file(&local_sock);
     let _ = fs::remove_dir_all(&root);
 }

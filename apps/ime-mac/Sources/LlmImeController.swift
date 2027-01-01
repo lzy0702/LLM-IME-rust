@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import CoreGraphics
 import Foundation
 import InputMethodKit
 
@@ -9,7 +10,7 @@ private let notFoundRange = NSRange(location: NSNotFound, length: 0)
 
 @objc(LlmImeController)
 final class LlmImeController: IMKInputController {
-    private let sessionId = UUID().uuidString
+    private var currentSessionId: String = ""
     private var hasMarkedText = false
     private weak var lastClient: IMKTextInput?
 
@@ -18,12 +19,92 @@ final class LlmImeController: IMKInputController {
         set { UserDefaults.standard.set(newValue, forKey: verticalLayoutDefaultsKey) }
     }
 
+    private static func sanitizeSessionComponent(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(min(raw.count, 64))
+        for scalar in raw.unicodeScalars {
+            if out.count >= 64 {
+                break
+            }
+            let v = scalar.value
+            let isAsciiAlnum = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+            if isAsciiAlnum || v == 0x2E || v == 0x5F || v == 0x2D {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out.append("_")
+            }
+        }
+        return out
+    }
+
+    private static func frontmostWindowID(for pid: pid_t) -> CGWindowID? {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+
+        var fallbackWindowID: CGWindowID?
+        for entry in infoList {
+            guard let ownerPid = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                  ownerPid.int32Value == pid,
+                  let layer = entry[kCGWindowLayer as String] as? NSNumber,
+                  layer.intValue == 0,
+                  let windowNumber = entry[kCGWindowNumber as String] as? NSNumber else {
+                continue
+            }
+            if let alpha = entry[kCGWindowAlpha as String] as? NSNumber,
+               alpha.doubleValue <= 0.01 {
+                continue
+            }
+            let wid = CGWindowID(windowNumber.uint32Value)
+            if fallbackWindowID == nil {
+                fallbackWindowID = wid
+            }
+            if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+               rect.width >= 32,
+               rect.height >= 32 {
+                return wid
+            }
+        }
+        return fallbackWindowID
+    }
+
+    private func resolveFocusSessionId(client textClient: IMKTextInput?) -> String {
+        let clientBundle = textClient?.bundleIdentifier() ?? ""
+        let sanitizedClientBundle = Self.sanitizeSessionComponent(clientBundle)
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let frontmostBundle = frontmost?.bundleIdentifier ?? ""
+
+        if let app = frontmost, sanitizedClientBundle.isEmpty || clientBundle == frontmostBundle {
+            let pid = app.processIdentifier
+            if let wid = Self.frontmostWindowID(for: pid) {
+                return "mac-\(pid)-w\(wid)"
+            }
+            if !sanitizedClientBundle.isEmpty {
+                return "mac-\(pid)-\(sanitizedClientBundle)"
+            }
+            return "mac-\(pid)"
+        }
+
+        if !sanitizedClientBundle.isEmpty {
+            return "mac-app-\(sanitizedClientBundle)"
+        }
+
+        return "mac-ctrl-\(UInt(bitPattern: ObjectIdentifier(self)))"
+    }
+
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
         if let textClient = inputClient as? IMKTextInput {
             lastClient = textClient
             textClient.overrideKeyboard(withKeyboardNamed: abcKeyboardLayoutID)
         }
+        currentSessionId = resolveFocusSessionId(client: lastClient)
         syncLayoutPreferenceToRustIfNeeded()
     }
 
@@ -51,7 +132,8 @@ final class LlmImeController: IMKInputController {
         let textClient = resolveClient(sender)
         textClient?.overrideKeyboard(withKeyboardNamed: abcKeyboardLayoutID)
         syncLayoutPreferenceToRustIfNeeded()
-        RustBridge.shared.ensureActive(controller: self, sessionId: sessionId)
+        currentSessionId = resolveFocusSessionId(client: textClient)
+        RustBridge.shared.ensureActive(controller: self, sessionId: currentSessionId)
     }
 
     override func deactivateServer(_ sender: Any!) {
@@ -68,7 +150,7 @@ final class LlmImeController: IMKInputController {
             }
             hasMarkedText = false
         }
-        RustBridge.shared.deactivateIfCurrent(controller: self, sessionId: sessionId)
+        RustBridge.shared.deactivateIfCurrent(controller: self, sessionId: currentSessionId)
         super.deactivateServer(sender)
     }
 
@@ -100,7 +182,10 @@ final class LlmImeController: IMKInputController {
             return false
         }
         let textClient = resolveClient(sender)
-        RustBridge.shared.ensureActive(controller: self, sessionId: sessionId)
+        if RustBridge.shared.activeController !== self || currentSessionId.isEmpty {
+            currentSessionId = resolveFocusSessionId(client: textClient)
+        }
+        RustBridge.shared.ensureActive(controller: self, sessionId: currentSessionId)
 
         let isFlagsChanged = event.type == .flagsChanged
         let chars = isFlagsChanged ? nil : event.characters
@@ -199,7 +284,7 @@ final class LlmImeController: IMKInputController {
             state: state,
             vertical: Self.candidateVertical,
             client: textClient,
-            sessionId: sessionId
+            sessionId: currentSessionId
         )
     }
 
@@ -249,6 +334,9 @@ final class LlmImeController: IMKInputController {
         addItem(isVertical ? "候选框：切换为横排" : "候选框：切换为竖排", action: #selector(toggleCandidateLayout(_:)))
         menu.addItem(.separator())
 
+        addItem("清空当前窗口上下文", action: #selector(resetCurrentSessionContext(_:)))
+        menu.addItem(.separator())
+
         addItem("打开管理设置页", action: #selector(openAdminOrModels(_:)))
         addItem("打开模型目录", action: #selector(openModelsDirectory(_:)))
         addItem("重启后台引擎", action: #selector(restartBackendEngine(_:)))
@@ -295,6 +383,20 @@ final class LlmImeController: IMKInputController {
         Self.candidateVertical.toggle()
         RustBridge.shared.toggleLayout()
         refreshCandidatesFromBridge()
+    }
+
+    @objc func resetCurrentSessionContext(_ sender: Any?) {
+        if hasMarkedText {
+            let activeClient = lastClient ?? client()
+            activeClient?.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: notFoundRange
+            )
+            hasMarkedText = false
+        }
+        RustBridge.shared.resetSession()
+        CandidatePanel.shared.hide()
     }
 
     @objc func openAdminOrModels(_ sender: Any?) {

@@ -415,3 +415,19 @@ cmake --build .tools/llama-cpp-metal-build --config Release -j "$(sysctl -n hw.n
 5. **中英文切换与候选横竖排**：沿用「单击左右 Shift」切中英（`ShiftTapTracker` 彻底规避 `Shift+字母`/`Shift+点击` 抬起误触发）；候选横竖排作为前端菜单开关存入 `UserDefaults`（`"candidateVertical"`），保持 `settings.json` 与 `apps/web` 零 schema 改动。
 6. **`start-backend.sh` 与日志轮转**：严禁对含空格路径的 `backend-launch.env` 使用 `source`/`.`，改为逐行键值解析；使用 POSIX `wc -c` 在 `backend.log > 5 MB` 时轮转为 `backend.log.prev`。
 7. **无模型首装与冷启动重启**：`launcher.rs` 校验 `GGUF` 4 字节魔数，无模型时零风暴静默退避并监听 `models/` 目录 `mtime` 自动恢复；菜单「重启推理后端」在后端存活时发带 `Host` 头的 `POST /api/backend/restart`，在后端未起时直接拉起 `start-backend.sh`。
+
+---
+
+## 10. Mode D（Metal GPU）与 macOS 多槽焦点上下文（合入 `phase2b`）
+
+1. **Mode D 前缀树重排支持 Metal**：
+   - `crates/llm-ime-be-core/src/trie_rescorer.rs` 将 `DeviceBackend::Metal` 并入 GPU 预算档（`GPU_MAX_CANDIDATES` / `GPU_MAX_TRIE_NODES` / `GPU_MIXED_MAX_TRIE_NODES`）。
+   - `apps/backend-rs/src/startup.rs` 将 `settings.context_slots`（默认 `4`，范围 `1..=8`）透传至 `LlamaEngineOptions.context_slots`，配合 `llama.cpp` 统一 KV 池（`kv_unified = true`、`n_seq_max = 32`）提供 `0..S-1` 常驻焦点槽位与 `S..31` 瞬态树分支。
+2. **稳定窗口/应用焦点会话 ID（零 TCC 权限）**：
+   - `apps/ime-mac/Sources/LlmImeController.swift` 使用纯公开 API（`IMKTextInput.bundleIdentifier()`、`NSWorkspace.shared.frontmostApplication`、`CGWindowListCopyWindowInfo`，**严禁**读取 `kCGWindowName` 以防触发屏幕录制权限弹窗）生成确定性 `session_id`：`mac-{pid}-w{wid}`（回退 `mac-{pid}-{bundle}` / `mac-app-{bundle}` / `mac-ctrl-{objid}`）。
+   - 仅在 `activateServer` 或控制器首次接管焦点时刷新 `session_id`，零按键级 CoreGraphics 开销。
+3. **切窗保活与显式清空语义**：
+   - `crates/llm-ime-mac/src/bridge.rs::deactivate_session` **不再**发送 `ResetSession`（仅在组合中发送 `CancelGeneration`），确保切走窗口后其常驻 KV 槽位完好保留；菜单新增「**清空当前窗口上下文**」动作，通过 C-ABI `llm_ime_reset_session` 显式清理当前窗口上下文。
+4. **UDS 客户端重连保持、同会话抢占与 FIFO 屏障**：
+   - `crates/llm-ime-mac/src/uds_client.rs` 维护 `DesiredSession` 跨断线自动重连；队列仅合并相邻同会话 `QueryCandidates` 与相同 `Hello`，严禁跨 `Commit`/`Hello`/`CancelGeneration`/`ResetSession`/`PatchSettings` 重排；同会话新代际查询自动先发 `CancelGeneration` 抢占旧代际 Mode D 计算。
+

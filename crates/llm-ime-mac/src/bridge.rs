@@ -287,11 +287,8 @@ impl SharedCore {
                     punct_style,
                     ..
                 } => {
-                    let active_matches = st
-                        .current_session_id
-                        .as_deref()
-                        .map(|s| s == session_id)
-                        .unwrap_or(true);
+                    let active_matches =
+                        st.current_session_id.as_deref().unwrap_or("default") == session_id;
                     if active_matches && st.input.special_mode() == SpecialInputMode::None {
                         st.input.set_punct_style(punct_style);
                         let raw = st.input.raw_keys().to_string();
@@ -363,27 +360,46 @@ impl LlmImeBridge {
 
     pub fn activate_session(&self, session_id: Option<&str>, current_modifier_flags: u64) {
         let sid = session_id
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_string();
         let should_hello;
+        let mut prev_cancel: Option<(String, u64)> = None;
         {
             let mut st = lock_unpoison(&self.shared.state);
-            st.current_session_id = Some(sid.clone());
+            let prev_sid = st.current_session_id.clone();
+            let changed = prev_sid.as_deref() != Some(sid.as_str());
+            if changed {
+                if st.input.composing() {
+                    st.input.cancel();
+                    prev_cancel = Some((
+                        prev_sid.unwrap_or_else(|| "default".to_string()),
+                        st.input.generation(),
+                    ));
+                }
+                st.current_session_id = Some(sid.clone());
+            }
             st.shift_tracker.reset(current_modifier_flags);
             if !st.connected {
                 let _ = st.launcher.on_activate_session();
             }
-            should_hello = st.connected || !st.launcher.state().is_missing_model();
+            should_hello =
+                (st.connected || !st.launcher.state().is_missing_model()) && (changed || !st.connected);
         }
-        if let Some(uds) = self.uds.as_ref().filter(|_| should_hello) {
-            uds.hello(sid, true);
+        if let Some(uds) = self.uds.as_ref() {
+            if let Some((old_sid, old_gen)) = prev_cancel {
+                uds.cancel_generation(old_sid, old_gen);
+            }
+            if should_hello {
+                uds.hello(sid, true);
+            }
         }
         self.shared.notifier.notify();
     }
 
     pub fn deactivate_session(&self, session_id: Option<&str>) {
-        let mut cancel_sid = None;
+        let mut cancel_cmd: Option<(String, u64)> = None;
         let mut notify = false;
         {
             let mut st = lock_unpoison(&self.shared.state);
@@ -393,23 +409,48 @@ impl LlmImeBridge {
                 (None, _) => false,
             };
             if matches {
+                let sid = st.current_session_id.take().unwrap_or_else(|| "default".to_string());
                 if st.input.composing() {
                     let prev = st.input.raw_keys().to_string();
                     if !prev.is_empty() {
                         st.pending_commit.push_str(&prev);
                     }
                     st.input.cancel();
+                    cancel_cmd = Some((sid, st.input.generation()));
                 }
-                cancel_sid = st.current_session_id.take();
                 notify = true;
             }
         }
-        if let (Some(sid), Some(uds)) = (cancel_sid, self.uds.as_ref()) {
-            uds.reset_session(sid);
+        // Preserve the backend resident KV slot across focus switches; only cancel in-flight generation.
+        if let (Some((sid, generation)), Some(uds)) = (cancel_cmd, self.uds.as_ref()) {
+            uds.cancel_generation(sid, generation);
         }
         if notify {
             self.shared.notifier.notify();
         }
+    }
+
+    /// Explicitly resets the active window's backend context slot and clears local composition.
+    pub fn reset_session(&self) {
+        let (sid, cancel_gen) = {
+            let mut st = lock_unpoison(&self.shared.state);
+            let sid = st.session_id_or_default();
+            let cancel_gen = if st.input.composing() {
+                st.input.cancel();
+                Some(st.input.generation())
+            } else {
+                None
+            };
+            st.pending_commit.clear();
+            (sid, cancel_gen)
+        };
+        if let Some(uds) = &self.uds {
+            if let Some(generation) = cancel_gen {
+                uds.cancel_generation(sid.clone(), generation);
+            }
+            uds.reset_session(sid);
+        }
+        self.shared.notifier.notify();
     }
 
     pub fn handle_key(

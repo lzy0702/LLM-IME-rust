@@ -24,8 +24,8 @@ pub use launcher::{
     is_valid_gguf_file, post_backend_restart_http,
 };
 pub use uds_client::{
-    MacCommandQueue, MacWorkerCommand, UdsClientHandle, UdsWorkerEvent, WireGenMapper,
-    current_unix_epoch_ms,
+    DesiredSession, MacCommandQueue, MacWorkerCommand, UdsClientHandle, UdsWorkerEvent,
+    WireGenMapper, current_unix_epoch_ms, normalize_session_id,
 };
 
 #[repr(C)]
@@ -115,6 +115,19 @@ pub unsafe extern "C" fn llm_ime_deactivate_session(
         let h = unsafe { &*handle };
         let sid = opt_cstr_to_str(session_id_utf8);
         h.bridge.deactivate_session(sid);
+    }));
+}
+
+/// # Safety
+/// `handle` must be a valid pointer from [`llm_ime_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn llm_ime_reset_session(handle: *mut LlmImeHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        let h = unsafe { &*handle };
+        h.bridge.reset_session();
     }));
 }
 

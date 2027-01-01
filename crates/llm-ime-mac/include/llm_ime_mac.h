@@ -40,6 +40,7 @@ void llm_ime_activate_session(
 void llm_ime_deactivate_session(
     LlmImeHandle * _Nonnull handle,
     const char * _Nullable session_id_utf8);
+void llm_ime_reset_session(LlmImeHandle * _Nonnull handle);
 
 uint8_t llm_ime_handle_key(
     LlmImeHandle * _Nonnull handle,

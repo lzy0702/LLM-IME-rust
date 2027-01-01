@@ -169,6 +169,13 @@ final class RustBridge {
         CandidatePanel.shared.hide()
     }
 
+    func resetSession() {
+        guard let h = handle else {
+            return
+        }
+        llm_ime_reset_session(h)
+    }
+
     func handleKey(
         keyCode: UInt16,
         modifierFlags: UInt64,

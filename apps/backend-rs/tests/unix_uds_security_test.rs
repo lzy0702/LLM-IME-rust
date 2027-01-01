@@ -362,3 +362,159 @@ async fn unix_uds_flock_cloexec_leaf_lstat_peercred_and_http_time_wait_rebind() 
         "live listener on {p1} must not be hijacked; expected p2 > p1, got {p2}"
     );
 }
+
+#[tokio::test]
+async fn unix_uds_multislot_focus_switch_isolates_and_preserves_context() {
+    let root = short_tmp_root("mslot");
+    let _cleanup = DirCleanup(root.clone());
+    let sock_path = root.join("rt").join("lim2.sock");
+
+    let server = bind_lim2_unix_listener(&sock_path).expect("bind multislot unix listener");
+    let engine = build_test_engine().with_slots(4, 32);
+    let (core, hub) = build_test_core(&root, engine);
+    assert_eq!(core.context_slots(), 4);
+
+    let cancel_map = Arc::new(SessionCancelMap::new());
+    let listener_task = tokio::spawn(run_lim2_unix_listener(
+        server,
+        Arc::clone(&core),
+        Arc::clone(&hub),
+        Arc::clone(&cancel_map),
+    ));
+
+    let client = UnixStream::connect(&sock_path)
+        .await
+        .expect("connect to multislot unix listener");
+    let (mut cr, mut cw) = client.into_split();
+
+    // Window 1: mac-100-w1 -> Hello(warmup=true) + Commit
+    send_client_frame(
+        &mut cw,
+        1,
+        ClientMsg::Hello {
+            proto_ver: LIM2_PROTO_VERSION,
+            session_id: "mac-100-w1".to_owned(),
+            warmup: true,
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 1).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Welcome { session_id, .. }),
+            ..
+        } => assert_eq!(session_id, "mac-100-w1"),
+        other => panic!("expected Welcome for mac-100-w1, got {other:?}"),
+    }
+    let slot_w1 = core
+        .session_resident_slot("mac-100-w1")
+        .expect("mac-100-w1 must occupy a resident slot");
+
+    send_client_frame(
+        &mut cw,
+        2,
+        ClientMsg::Commit {
+            session_id: "mac-100-w1".to_owned(),
+            text: "今天天气不错".to_owned(),
+            is_new: true,
+            update: true,
+            learn: false,
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 2).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Committed { .. }),
+            ..
+        } => {}
+        other => panic!("expected Committed for mac-100-w1, got {other:?}"),
+    }
+
+    // Window 2: mac-200-w2 -> Hello(warmup=true) + Commit
+    send_client_frame(
+        &mut cw,
+        3,
+        ClientMsg::Hello {
+            proto_ver: LIM2_PROTO_VERSION,
+            session_id: "mac-200-w2".to_owned(),
+            warmup: true,
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 3).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Welcome { session_id, .. }),
+            ..
+        } => assert_eq!(session_id, "mac-200-w2"),
+        other => panic!("expected Welcome for mac-200-w2, got {other:?}"),
+    }
+    let slot_w2 = core
+        .session_resident_slot("mac-200-w2")
+        .expect("mac-200-w2 must occupy a resident slot");
+    assert_ne!(
+        slot_w1, slot_w2,
+        "distinct macOS windows must occupy distinct resident KV slots"
+    );
+
+    send_client_frame(
+        &mut cw,
+        4,
+        ClientMsg::Commit {
+            session_id: "mac-200-w2".to_owned(),
+            text: "重构架构设计".to_owned(),
+            is_new: true,
+            update: true,
+            learn: false,
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 4).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Committed { .. }),
+            ..
+        } => {}
+        other => panic!("expected Committed for mac-200-w2, got {other:?}"),
+    }
+
+    // Switch back to Window 1: BOTH windows remain resident in their original slots!
+    send_client_frame(
+        &mut cw,
+        5,
+        ClientMsg::Hello {
+            proto_ver: LIM2_PROTO_VERSION,
+            session_id: "mac-100-w1".to_owned(),
+            warmup: true,
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 5).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Welcome { session_id, .. }),
+            ..
+        } => assert_eq!(session_id, "mac-100-w1"),
+        other => panic!("expected Welcome returning to mac-100-w1, got {other:?}"),
+    }
+    assert_eq!(core.session_resident_slot("mac-100-w1"), Some(slot_w1));
+    assert_eq!(core.session_resident_slot("mac-200-w2"), Some(slot_w2));
+    assert_eq!(core.active_slot(), slot_w1);
+    assert_eq!(core.active_session_id(), "mac-100-w1");
+
+    // Explicit ResetSession clears mac-200-w2 without disturbing mac-100-w1's resident slot.
+    send_client_frame(
+        &mut cw,
+        6,
+        ClientMsg::ResetSession {
+            session_id: "mac-200-w2".to_owned(),
+        },
+    )
+    .await;
+    match read_response_for(&mut cr, 6).await {
+        ServerFrame::Response {
+            result: Ok(ServerResp::Ack),
+            ..
+        } => {}
+        other => panic!("expected Ack for ResetSession, got {other:?}"),
+    }
+    assert_eq!(core.session_resident_slot("mac-100-w1"), Some(slot_w1));
+
+    listener_task.abort();
+}

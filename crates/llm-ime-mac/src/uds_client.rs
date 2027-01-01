@@ -88,7 +88,37 @@ pub enum MacWorkerCommand {
     Shutdown,
 }
 
+/// Normalizes a backend session identifier, falling back to `"default"` when empty or whitespace.
+pub fn normalize_session_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Desired session preserved across UDS disconnects and automatic reconnects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredSession {
+    pub session_id: String,
+    pub warmup: bool,
+}
+
+impl Default for DesiredSession {
+    fn default() -> Self {
+        Self {
+            session_id: "default".to_string(),
+            warmup: false,
+        }
+    }
+}
+
 /// Thread-safe FIFO command queue for the UDS worker thread.
+///
+/// Coalesces consecutive `QueryCandidates` for the same `session_id` and consecutive identical
+/// `Hello` commands at the back of the queue, while never reordering across `Hello`, `Commit`,
+/// `CancelGeneration`, `ResetSession`, `PatchSettings`, or a different `session_id`.
 #[derive(Debug, Default)]
 pub struct MacCommandQueue {
     inner: Mutex<VecDeque<MacWorkerCommand>>,
@@ -105,8 +135,50 @@ impl MacCommandQueue {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.push_back(cmd);
+        match (&cmd, guard.back_mut()) {
+            (
+                MacWorkerCommand::QueryCandidates { session_id, .. },
+                Some(MacWorkerCommand::QueryCandidates {
+                    session_id: prev_sid,
+                    ..
+                }),
+            ) if normalize_session_id(prev_sid) == normalize_session_id(session_id) => {
+                *guard.back_mut().unwrap() = cmd;
+            }
+            (
+                MacWorkerCommand::Hello {
+                    session_id,
+                    warmup,
+                },
+                Some(MacWorkerCommand::Hello {
+                    session_id: prev_sid,
+                    warmup: prev_warmup,
+                }),
+            ) if normalize_session_id(prev_sid) == normalize_session_id(session_id) => {
+                *prev_warmup |= *warmup;
+            }
+            _ => {
+                guard.push_back(cmd);
+            }
+        }
         self.notify.notify_one();
+    }
+
+    pub fn pop_front_if_hello(&self) -> Option<(String, bool)> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.front() {
+            Some(MacWorkerCommand::Hello { .. }) => {}
+            _ => return None,
+        }
+        match guard.pop_front() {
+            Some(MacWorkerCommand::Hello { session_id, warmup }) => {
+                Some((normalize_session_id(&session_id), warmup))
+            }
+            _ => None,
+        }
     }
 
     pub fn pop_timeout(&self, timeout: Duration) -> Option<MacWorkerCommand> {
@@ -172,7 +244,7 @@ pub enum UdsWorkerEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReqKind {
-    Hello,
+    Hello { initial: bool },
     QueryCandidates,
     CancelGeneration,
     Commit,
@@ -290,6 +362,7 @@ fn run_reader_loop(
 ) {
     let _ = read_stream.set_read_timeout(Some(READER_POLL_TIMEOUT));
     let mut hdr = [0u8; 8];
+    let mut last_settings_epoch: Option<u64> = None;
     loop {
         if conn.reader_stop.load(Ordering::Acquire) {
             break;
@@ -339,6 +412,7 @@ fn run_reader_loop(
                 settings_epoch,
                 settings,
             }) => {
+                last_settings_epoch = Some(settings_epoch);
                 on_event(UdsWorkerEvent::SettingsUpdated {
                     settings_epoch,
                     settings,
@@ -360,11 +434,21 @@ fn run_reader_loop(
                         settings,
                         ..
                     }) => {
-                        on_event(UdsWorkerEvent::Connected {
-                            session_id: sid,
-                            settings,
-                            settings_epoch,
-                        });
+                        let is_initial = matches!(kind, Some(ReqKind::Hello { initial: true }));
+                        if is_initial {
+                            last_settings_epoch = Some(settings_epoch);
+                            on_event(UdsWorkerEvent::Connected {
+                                session_id: sid,
+                                settings,
+                                settings_epoch,
+                            });
+                        } else if last_settings_epoch != Some(settings_epoch) {
+                            last_settings_epoch = Some(settings_epoch);
+                            on_event(UdsWorkerEvent::SettingsUpdated {
+                                settings_epoch,
+                                settings,
+                            });
+                        }
                     }
                     Ok(ServerResp::Candidates {
                         generation,
@@ -407,6 +491,7 @@ fn run_reader_loop(
                         });
                     }
                     Ok(ServerResp::Settings(settings)) => {
+                        last_settings_epoch = Some(settings_epoch);
                         on_event(UdsWorkerEvent::SettingsUpdated {
                             settings_epoch,
                             settings,
@@ -451,6 +536,8 @@ fn run_worker_loop(
     let mut next_req_id = 1u64;
     let mut backoff = INITIAL_RECONNECT_BACKOFF;
     let mut carried_cmd: Option<MacWorkerCommand> = None;
+    let mut desired_session = DesiredSession::default();
+    let mut desired_explicit = false;
 
     while !shutdown.load(Ordering::Acquire) {
         let stream = match UnixStream::connect(&socket_path) {
@@ -481,84 +568,137 @@ fn run_worker_loop(
             run_reader_loop(read_stream, reader_conn, mapper, reader_cb);
         });
 
-        let mut current_session: Option<String> = None;
-
-        loop {
-            if shutdown.load(Ordering::Acquire) || conn.reader_done.load(Ordering::Acquire) {
-                break;
-            }
-            let cmd = match carried_cmd.take() {
-                Some(c) => c,
-                None => match queue.pop_timeout(WRITER_POLL_TIMEOUT) {
-                    Some(c) => c,
-                    None => continue,
-                },
+        // Seed desired_session from a leading queued Hello before the first handshake
+        // so we avoid a wasted "default" warmup round-trip.
+        if let Some((sid, warmup)) = (!desired_explicit)
+            .then(|| queue.pop_front_if_hello())
+            .flatten()
+        {
+            desired_session = DesiredSession {
+                session_id: sid,
+                warmup,
             };
+            desired_explicit = true;
+        }
 
-            let write_result: std::io::Result<()> = match cmd {
-                MacWorkerCommand::Shutdown => {
-                    shutdown.store(true, Ordering::Release);
+        let init_sid = desired_session.session_id.clone();
+        let init_warmup = desired_session.warmup;
+        let init_req_id = next_req_id;
+        next_req_id += 1;
+        conn.insert_pending(
+            init_req_id,
+            PendingReq {
+                kind: ReqKind::Hello { initial: true },
+                session_id: init_sid.clone(),
+                raw_keys: String::new(),
+            },
+        );
+        let mut current_session: Option<String> = Some(init_sid.clone());
+        let mut current_warmed = init_warmup;
+        let init_write_ok = write_client_frame(
+            &mut write_stream,
+            init_req_id,
+            ClientMsg::Hello {
+                proto_ver: LIM2_PROTO_VERSION,
+                session_id: init_sid,
+                warmup: init_warmup,
+            },
+        )
+        .is_ok();
+
+        if init_write_ok {
+            loop {
+                if shutdown.load(Ordering::Acquire) || conn.reader_done.load(Ordering::Acquire) {
                     break;
                 }
-                MacWorkerCommand::Hello { session_id, warmup } => {
-                    let switching = current_session.as_deref() != Some(session_id.as_str());
-                    if let Some((prev_sid, prev_wire_gen)) =
-                        switching.then(|| conn.take_in_flight()).flatten()
-                    {
-                        let req_id = next_req_id;
-                        next_req_id += 1;
-                        conn.insert_pending(
-                            req_id,
-                            PendingReq {
-                                kind: ReqKind::CancelGeneration,
-                                session_id: prev_sid.clone(),
-                                raw_keys: String::new(),
-                            },
-                        );
-                        if write_client_frame(
-                            &mut write_stream,
-                            req_id,
-                            ClientMsg::CancelGeneration {
-                                session_id: prev_sid,
-                                up_to_generation: prev_wire_gen,
-                            },
-                        )
-                        .is_err()
-                        {
-                            carried_cmd = Some(MacWorkerCommand::Hello { session_id, warmup });
-                            break;
+                let cmd = match carried_cmd.take() {
+                    Some(c) => c,
+                    None => match queue.pop_timeout(WRITER_POLL_TIMEOUT) {
+                        Some(c) => c,
+                        None => continue,
+                    },
+                };
+
+                let write_result: std::io::Result<()> = match cmd {
+                    MacWorkerCommand::Shutdown => {
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                    MacWorkerCommand::Hello { session_id, warmup } => {
+                        let sid = normalize_session_id(&session_id);
+                        desired_session = DesiredSession {
+                            session_id: sid.clone(),
+                            warmup,
+                        };
+                        desired_explicit = true;
+                        let same_session = current_session.as_deref() == Some(sid.as_str());
+                        if same_session && (!warmup || current_warmed) {
+                            Ok(())
+                        } else {
+                            if let Some((prev_sid, prev_wire_gen)) =
+                                (!same_session).then(|| conn.take_in_flight()).flatten()
+                            {
+                                let req_id = next_req_id;
+                                next_req_id += 1;
+                                conn.insert_pending(
+                                    req_id,
+                                    PendingReq {
+                                        kind: ReqKind::CancelGeneration,
+                                        session_id: prev_sid.clone(),
+                                        raw_keys: String::new(),
+                                    },
+                                );
+                                if write_client_frame(
+                                    &mut write_stream,
+                                    req_id,
+                                    ClientMsg::CancelGeneration {
+                                        session_id: prev_sid,
+                                        up_to_generation: prev_wire_gen,
+                                    },
+                                )
+                                .is_err()
+                                {
+                                    carried_cmd =
+                                        Some(MacWorkerCommand::Hello { session_id: sid, warmup });
+                                    break;
+                                }
+                            }
+                            let req_id = next_req_id;
+                            next_req_id += 1;
+                            conn.insert_pending(
+                                req_id,
+                                PendingReq {
+                                    kind: ReqKind::Hello { initial: false },
+                                    session_id: sid.clone(),
+                                    raw_keys: String::new(),
+                                },
+                            );
+                            current_session = Some(sid.clone());
+                            current_warmed = warmup;
+                            write_client_frame(
+                                &mut write_stream,
+                                req_id,
+                                ClientMsg::Hello {
+                                    proto_ver: LIM2_PROTO_VERSION,
+                                    session_id: sid,
+                                    warmup,
+                                },
+                            )
                         }
                     }
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::Hello,
-                            session_id: session_id.clone(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    current_session = Some(session_id.clone());
-                    write_client_frame(
-                        &mut write_stream,
-                        req_id,
-                        ClientMsg::Hello {
-                            proto_ver: LIM2_PROTO_VERSION,
-                            session_id,
-                            warmup,
-                        },
-                    )
-                }
-                MacWorkerCommand::QueryCandidates {
-                    session_id,
-                    generation,
-                    raw_keys,
-                    limit,
-                } => {
-                    let switching = current_session.as_deref() != Some(session_id.as_str());
-                    if switching {
-                        if let Some((prev_sid, prev_wire_gen)) = conn.take_in_flight() {
+                    MacWorkerCommand::QueryCandidates {
+                        session_id,
+                        generation,
+                        raw_keys,
+                        limit,
+                    } => {
+                        let sid = normalize_session_id(&session_id);
+                        let wire_gen = mapper.to_wire(generation);
+                        let switching = current_session.as_deref() != Some(sid.as_str());
+                        let prev_to_cancel = conn.take_in_flight().filter(|(prev_sid, prev_wg)| {
+                            prev_sid != &sid || wire_gen > *prev_wg
+                        });
+                        if let Some((prev_sid, prev_wire_gen)) = prev_to_cancel {
                             let cancel_id = next_req_id;
                             next_req_id += 1;
                             conn.insert_pending(
@@ -580,7 +720,7 @@ fn run_worker_loop(
                             .is_err()
                             {
                                 carried_cmd = Some(MacWorkerCommand::QueryCandidates {
-                                    session_id,
+                                    session_id: sid,
                                     generation,
                                     raw_keys,
                                     limit,
@@ -588,175 +728,189 @@ fn run_worker_loop(
                                 break;
                             }
                         }
-                        let hello_id = next_req_id;
+                        if switching {
+                            desired_session = DesiredSession {
+                                session_id: sid.clone(),
+                                warmup: true,
+                            };
+                            desired_explicit = true;
+                            let hello_id = next_req_id;
+                            next_req_id += 1;
+                            conn.insert_pending(
+                                hello_id,
+                                PendingReq {
+                                    kind: ReqKind::Hello { initial: false },
+                                    session_id: sid.clone(),
+                                    raw_keys: String::new(),
+                                },
+                            );
+                            if write_client_frame(
+                                &mut write_stream,
+                                hello_id,
+                                ClientMsg::Hello {
+                                    proto_ver: LIM2_PROTO_VERSION,
+                                    session_id: sid.clone(),
+                                    warmup: true,
+                                },
+                            )
+                            .is_err()
+                            {
+                                carried_cmd = Some(MacWorkerCommand::QueryCandidates {
+                                    session_id: sid,
+                                    generation,
+                                    raw_keys,
+                                    limit,
+                                });
+                                break;
+                            }
+                            current_session = Some(sid.clone());
+                            current_warmed = true;
+                        }
+
+                        conn.set_in_flight(sid.clone(), wire_gen);
+                        let req_id = next_req_id;
                         next_req_id += 1;
                         conn.insert_pending(
-                            hello_id,
+                            req_id,
                             PendingReq {
-                                kind: ReqKind::Hello,
-                                session_id: session_id.clone(),
+                                kind: ReqKind::QueryCandidates,
+                                session_id: sid.clone(),
+                                raw_keys: raw_keys.clone(),
+                            },
+                        );
+                        write_client_frame(
+                            &mut write_stream,
+                            req_id,
+                            ClientMsg::QueryCandidates {
+                                session_id: sid,
+                                generation: wire_gen,
+                                raw_keys,
+                                limit,
+                            },
+                        )
+                    }
+                    MacWorkerCommand::CancelGeneration {
+                        session_id,
+                        up_to_generation,
+                    } => {
+                        let sid = normalize_session_id(&session_id);
+                        let wire_gen = mapper.to_wire(up_to_generation);
+                        conn.clear_in_flight_if_matches(&sid, wire_gen);
+                        let req_id = next_req_id;
+                        next_req_id += 1;
+                        conn.insert_pending(
+                            req_id,
+                            PendingReq {
+                                kind: ReqKind::CancelGeneration,
+                                session_id: sid.clone(),
                                 raw_keys: String::new(),
                             },
                         );
-                        if write_client_frame(
+                        write_client_frame(
                             &mut write_stream,
-                            hello_id,
-                            ClientMsg::Hello {
-                                proto_ver: LIM2_PROTO_VERSION,
-                                session_id: session_id.clone(),
-                                warmup: true,
+                            req_id,
+                            ClientMsg::CancelGeneration {
+                                session_id: sid,
+                                up_to_generation: wire_gen,
                             },
                         )
-                        .is_err()
-                        {
-                            carried_cmd = Some(MacWorkerCommand::QueryCandidates {
-                                session_id,
-                                generation,
-                                raw_keys,
-                                limit,
-                            });
-                            break;
-                        }
-                        current_session = Some(session_id.clone());
                     }
+                    MacWorkerCommand::Commit {
+                        session_id,
+                        text,
+                        is_new,
+                        update,
+                        learn,
+                    } => {
+                        let sid = normalize_session_id(&session_id);
+                        let req_id = next_req_id;
+                        next_req_id += 1;
+                        conn.insert_pending(
+                            req_id,
+                            PendingReq {
+                                kind: ReqKind::Commit,
+                                session_id: sid.clone(),
+                                raw_keys: String::new(),
+                            },
+                        );
+                        write_client_frame(
+                            &mut write_stream,
+                            req_id,
+                            ClientMsg::Commit {
+                                session_id: sid,
+                                text,
+                                is_new,
+                                update,
+                                learn,
+                            },
+                        )
+                    }
+                    MacWorkerCommand::ResetSession { session_id } => {
+                        let sid = normalize_session_id(&session_id);
+                        let req_id = next_req_id;
+                        next_req_id += 1;
+                        conn.insert_pending(
+                            req_id,
+                            PendingReq {
+                                kind: ReqKind::ResetSession,
+                                session_id: sid.clone(),
+                                raw_keys: String::new(),
+                            },
+                        );
+                        write_client_frame(
+                            &mut write_stream,
+                            req_id,
+                            ClientMsg::ResetSession { session_id: sid },
+                        )
+                    }
+                    MacWorkerCommand::GetSettings => {
+                        let req_id = next_req_id;
+                        next_req_id += 1;
+                        conn.insert_pending(
+                            req_id,
+                            PendingReq {
+                                kind: ReqKind::GetSettings,
+                                session_id: String::new(),
+                                raw_keys: String::new(),
+                            },
+                        );
+                        write_client_frame(&mut write_stream, req_id, ClientMsg::GetSettings)
+                    }
+                    MacWorkerCommand::PatchSettings(patch) => {
+                        let req_id = next_req_id;
+                        next_req_id += 1;
+                        conn.insert_pending(
+                            req_id,
+                            PendingReq {
+                                kind: ReqKind::PatchSettings,
+                                session_id: String::new(),
+                                raw_keys: String::new(),
+                            },
+                        );
+                        write_client_frame(
+                            &mut write_stream,
+                            req_id,
+                            ClientMsg::PatchSettings(patch),
+                        )
+                    }
+                    MacWorkerCommand::Ping => {
+                        let req_id = next_req_id;
+                        next_req_id += 1;
+                        conn.insert_pending(
+                            req_id,
+                            PendingReq {
+                                kind: ReqKind::Ping,
+                                session_id: String::new(),
+                                raw_keys: String::new(),
+                            },
+                        );
+                        write_client_frame(&mut write_stream, req_id, ClientMsg::Ping)
+                    }
+                };
 
-                    let wire_gen = mapper.to_wire(generation);
-                    conn.set_in_flight(session_id.clone(), wire_gen);
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::QueryCandidates,
-                            session_id: session_id.clone(),
-                            raw_keys: raw_keys.clone(),
-                        },
-                    );
-                    write_client_frame(
-                        &mut write_stream,
-                        req_id,
-                        ClientMsg::QueryCandidates {
-                            session_id,
-                            generation: wire_gen,
-                            raw_keys,
-                            limit,
-                        },
-                    )
+                if write_result.is_err() {
+                    break;
                 }
-                MacWorkerCommand::CancelGeneration {
-                    session_id,
-                    up_to_generation,
-                } => {
-                    let wire_gen = mapper.to_wire(up_to_generation);
-                    conn.clear_in_flight_if_matches(&session_id, wire_gen);
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::CancelGeneration,
-                            session_id: session_id.clone(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    write_client_frame(
-                        &mut write_stream,
-                        req_id,
-                        ClientMsg::CancelGeneration {
-                            session_id,
-                            up_to_generation: wire_gen,
-                        },
-                    )
-                }
-                MacWorkerCommand::Commit {
-                    session_id,
-                    text,
-                    is_new,
-                    update,
-                    learn,
-                } => {
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::Commit,
-                            session_id: session_id.clone(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    write_client_frame(
-                        &mut write_stream,
-                        req_id,
-                        ClientMsg::Commit {
-                            session_id,
-                            text,
-                            is_new,
-                            update,
-                            learn,
-                        },
-                    )
-                }
-                MacWorkerCommand::ResetSession { session_id } => {
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::ResetSession,
-                            session_id: session_id.clone(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    write_client_frame(
-                        &mut write_stream,
-                        req_id,
-                        ClientMsg::ResetSession { session_id },
-                    )
-                }
-                MacWorkerCommand::GetSettings => {
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::GetSettings,
-                            session_id: String::new(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    write_client_frame(&mut write_stream, req_id, ClientMsg::GetSettings)
-                }
-                MacWorkerCommand::PatchSettings(patch) => {
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::PatchSettings,
-                            session_id: String::new(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    write_client_frame(&mut write_stream, req_id, ClientMsg::PatchSettings(patch))
-                }
-                MacWorkerCommand::Ping => {
-                    let req_id = next_req_id;
-                    next_req_id += 1;
-                    conn.insert_pending(
-                        req_id,
-                        PendingReq {
-                            kind: ReqKind::Ping,
-                            session_id: String::new(),
-                            raw_keys: String::new(),
-                        },
-                    );
-                    write_client_frame(&mut write_stream, req_id, ClientMsg::Ping)
-                }
-            };
-
-            if write_result.is_err() {
-                break;
             }
         }
 
