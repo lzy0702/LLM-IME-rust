@@ -11,10 +11,9 @@ use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows_core::{GUID, HRESULT};
 
-/// # Safety
-/// Called by the Windows loader according to the `DllMain` contract.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn DllMain(
+/// Internal `DllMain` implementation called via architecture-specific
+/// `global_asm!` forwarding thunks below.
+unsafe extern "system" fn dll_main_impl(
     instance: HMODULE,
     reason: u32,
     _reserved: *mut c_void,
@@ -31,6 +30,44 @@ pub unsafe extern "system" fn DllMain(
     });
     1
 }
+
+// Expose `DllMain` to MSVC CRT `_DllMainCRTStartup` via `global_asm!` rather
+// than `#[unsafe(no_mangle)]`: since Rust 1.100 (PR #158294), `rustc` writes
+// `/EXPORT:` directives into `symbols.o`'s `.drectve` for every `no_mangle`
+// symbol in a `cdylib`, which would leak `DllMain` into the PE export table
+// alongside `LlmIme.def`'s 4 `PRIVATE` COM exports.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl DllMain",
+    ".def DllMain; .scl 2; .type 32; .endef",
+    "DllMain:",
+    "jmp {target}",
+    target = sym dll_main_impl,
+);
+
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl _DllMain@12",
+    ".def _DllMain@12; .scl 2; .type 32; .endef",
+    "_DllMain@12:",
+    "jmp {target}",
+    target = sym dll_main_impl,
+);
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".text",
+    ".p2align 2",
+    ".globl DllMain",
+    ".def DllMain; .scl 2; .type 32; .endef",
+    "DllMain:",
+    "b {target}",
+    target = sym dll_main_impl,
+);
 
 /// # Safety
 /// Called by COM according to the `DllCanUnloadNow` contract.

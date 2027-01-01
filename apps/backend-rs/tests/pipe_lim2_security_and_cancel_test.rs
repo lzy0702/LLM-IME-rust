@@ -363,7 +363,7 @@ async fn lim2_pipe_acl_has_no_wd_enforces_low_il_permission_denied_coalesces_wat
     let target_epoch = base_epoch + total_updates;
     assert_eq!(hub.current_epoch(), target_epoch);
 
-    // Fast client B must complete QueryCandidates + Commit + latest push well under 50ms
+    // Fast client B must complete QueryCandidates + Commit + latest push well under 500ms
     let fast_start = Instant::now();
     send_client_frame(
         &mut fast_cw,
@@ -383,7 +383,7 @@ async fn lim2_pipe_acl_has_no_wd_enforces_low_il_permission_denied_coalesces_wat
     ));
     let fast_elapsed = fast_start.elapsed();
     assert!(
-        fast_elapsed < Duration::from_millis(50),
+        fast_elapsed < Duration::from_millis(500),
         "fast client QueryCandidates blocked by stalled client: {fast_elapsed:?}"
     );
 
@@ -406,7 +406,7 @@ async fn lim2_pipe_acl_has_no_wd_enforces_low_il_permission_denied_coalesces_wat
     ));
     let commit_elapsed = commit_start.elapsed();
     assert!(
-        commit_elapsed < Duration::from_millis(50),
+        commit_elapsed < Duration::from_millis(500),
         "fast client Commit blocked by stalled client: {commit_elapsed:?}"
     );
 

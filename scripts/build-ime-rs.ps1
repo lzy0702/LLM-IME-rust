@@ -240,16 +240,22 @@ if ($GrantAppContainerAcl -ne "") {
 
 # ---- 7. Tests (unless -SkipTests) --------------------------------------------
 if (-not $SkipTests) {
-  $testArgs = @("test", "--workspace")
+  $testCommands = @(
+    @("test", "--workspace", "--exclude", "llm-ime-llama", "--exclude", "llm-ime-backend"),
+    @("test", "-p", "llm-ime-llama", "--no-default-features"),
+    @("test", "-p", "llm-ime-backend", "--no-default-features")
+  )
   $testDataDir = Join-Path ([IO.Path]::GetTempPath()) ("llm-ime-rs-data-" + $PID + "-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Path $testDataDir -Force | Out-Null
   $hadPrevDataDir = Test-Path Env:LLM_IME_DATA_DIR
   $prevDataDir = $env:LLM_IME_DATA_DIR
-  Write-Host ("=== Running cargo {0} (LLM_IME_DATA_DIR={1}) ===" -f ($testArgs -join " "), $testDataDir)
   Push-Location $repoRoot
   try {
     $env:LLM_IME_DATA_DIR = $testDataDir
-    Invoke-Checked "cargo" $testArgs "cargo test"
+    foreach ($testArgs in $testCommands) {
+      Write-Host ("=== Running cargo {0} (LLM_IME_DATA_DIR={1}) ===" -f ($testArgs -join " "), $testDataDir)
+      Invoke-Checked "cargo" $testArgs ("cargo " + ($testArgs -join " "))
+    }
   } finally {
     Pop-Location
     if ($hadPrevDataDir) {
