@@ -2,7 +2,7 @@
 //! `1579b02545274244eb159d204218d8dfab37baf0`.
 //!
 //! Strictly declares EXACTLY 9 types (6 opaque handles + 3 by-value structs)
-//! and EXACTLY 37 C functions (under `feature = "link-llama"`).
+//! and EXACTLY 42 C functions (under `feature = "link-llama"`).
 
 #![allow(non_camel_case_types, dead_code)]
 
@@ -111,7 +111,7 @@ pub(crate) struct llama_chat_message {
 
 pub(crate) const LLAMA_PROCESS_TYPE_DECODE: i32 = 1;
 
-// --- 37 C functions (only linked when `link-llama` feature is enabled) ---
+// --- 42 C functions (only linked when `link-llama` feature is enabled) ---
 
 #[cfg(feature = "link-llama")]
 unsafe extern "C" {
@@ -132,6 +132,8 @@ unsafe extern "C" {
     pub(crate) fn llama_model_free(model: *mut llama_model);
     pub(crate) fn llama_model_get_vocab(model: *const llama_model) -> *const llama_vocab;
     pub(crate) fn llama_vocab_n_tokens(vocab: *const llama_vocab) -> i32;
+    pub(crate) fn llama_model_is_recurrent(model: *const llama_model) -> bool;
+    pub(crate) fn llama_model_is_hybrid(model: *const llama_model) -> bool;
 
     pub(crate) fn llama_context_default_params() -> llama_context_params;
     pub(crate) fn llama_init_from_model(
@@ -194,6 +196,11 @@ unsafe extern "C" {
         seq_id: i32,
         id: i32,
     ) -> i32;
+    pub(crate) fn llama_batch_ext_add_seq(
+        batch: *mut llama_batch_ext,
+        idx: i32,
+        seq_id: i32,
+    ) -> bool;
     pub(crate) fn llama_batch_ext_set_pos(
         batch: *mut llama_batch_ext,
         idx: i32,
@@ -220,6 +227,14 @@ unsafe extern "C" {
         p0: i32,
         p1: i32,
     ) -> bool;
+    pub(crate) fn llama_memory_seq_cp(
+        mem: llama_memory_t,
+        seq_id_src: i32,
+        seq_id_dst: i32,
+        p0: i32,
+        p1: i32,
+    );
+    pub(crate) fn llama_memory_seq_keep(mem: llama_memory_t, seq_id: i32);
 
     pub(crate) fn llama_state_seq_get_size(ctx: *mut llama_context, seq_id: i32) -> usize;
     pub(crate) fn llama_state_seq_get_data(

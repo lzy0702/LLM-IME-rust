@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::ipc::WM_BACKEND_RESULT;
-use crate::ipc::native_lim2::{CommandQueue, WorkerCommand};
+use crate::ipc::native_lim2::{CommandQueue, DesiredSession, WorkerCommand, normalize_session_id};
 use crate::ipc::overlapped::OwnedEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +52,7 @@ struct EventChannel {
 struct SharedState {
     queue: Mutex<CommandQueue>,
     queue_event: OwnedEvent,
+    desired_session: Mutex<DesiredSession>,
     latest_candidate_gen: AtomicU64,
     shutdown: AtomicBool,
     shutdown_event: OwnedEvent,
@@ -83,6 +84,7 @@ impl BackendWorker {
         let shared = Arc::new(SharedState {
             queue: Mutex::new(CommandQueue::default()),
             queue_event,
+            desired_session: Mutex::new(DesiredSession::default()),
             latest_candidate_gen: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             shutdown_event,
@@ -140,6 +142,13 @@ impl BackendWorker {
 
     pub fn warmup(&self) {
         self.enqueue(WorkerCommand::Warmup);
+    }
+
+    pub fn switch_session(&self, session_id: impl Into<String>, warmup: bool) {
+        self.enqueue(WorkerCommand::SwitchSession {
+            session_id: session_id.into(),
+            warmup,
+        });
     }
 
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
@@ -228,6 +237,7 @@ fn worker_loop(pipe_path: String, hwnd_raw: Option<isize>, shared: Arc<SharedSta
             pipe_path: &pipe_path,
             queue: &shared.queue,
             queue_event: &shared.queue_event,
+            desired_session: &shared.desired_session,
             shutdown: &shared.shutdown,
             shutdown_event: &shared.shutdown_event,
             metrics: &shared.metrics,
@@ -263,6 +273,14 @@ fn worker_loop(pipe_path: String, hwnd_raw: Option<isize>, shared: Arc<SharedSta
                 q.pop_next()
             };
             match cmd {
+                Some(WorkerCommand::SwitchSession { session_id, warmup }) => {
+                    let mut ds = shared
+                        .desired_session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    ds.session_id = normalize_session_id(&session_id);
+                    ds.warmup = warmup;
+                }
                 Some(WorkerCommand::Candidates {
                     generation, keys, ..
                 }) => {

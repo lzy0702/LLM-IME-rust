@@ -14,19 +14,20 @@ pub mod persist;
 pub mod pinyin;
 pub mod stats;
 pub mod test_support;
+pub mod trie_rescorer;
 pub mod user_lexicon;
 pub mod utf8;
 
 pub use candidates::{
     CandidateEngine, RankedCandidate, SentenceCompleter, SentenceCompletion, dict_path_margin,
-    promote_homophone, sort_tiered, user_word_score,
+    promote_homophone, promote_homophone_with_options, sort_tiered, user_word_score,
 };
 pub use char_index::{CharEntry, CharIndex, char_score};
 pub use charset::CharsetConverter;
 pub use dict::{Dict, DictEntry, SentencePath, SyllableLattice, word_cost};
 pub use engine::{
     CancelToken, DeviceBackend, DeviceInfo, DeviceKind, InferenceEngine, KvPos,
-    MockInferenceEngine, TokenId,
+    MockInferenceEngine, TokenId, TrieBatchSpec, TrieEvalNode, TrieNodeLogits, logsumexp_f32,
 };
 pub use english::EnglishLexicon;
 pub use mixed_candidates::{MixedEnv, build_mixed_candidates};
@@ -38,8 +39,8 @@ pub use model_index::{ModelIndex, ModelMatch};
 pub use orchestrator::{
     BASE_PROMPT, BackendCore, COMPLETE_SENTENCE_BUDGET, COMPLETE_SENTENCE_MAX_STEPS, CommitOutcome,
     CommitReq, ContextSnapshot, ContextTokenEntry, EngineStatusSnapshot, LinguisticAssets,
-    MAX_INACTIVE_SESSIONS, MAX_KV_SNAPSHOTS, SESSION_TTL_MS, SessionSwitch, UserDataSnapshot,
-    UserWordEntry, compute_retained_user_tokens,
+    MAX_INACTIVE_SESSIONS, MAX_KV_SNAPSHOTS, PROMPT_USER_WORDS_CAP, SESSION_TTL_MS, SessionSwitch,
+    USER_PROMPT, UserDataSnapshot, UserWordEntry, compute_retained_user_tokens,
 };
 pub use persist::{
     MAX_PERSIST_FAILURES, PersistConfig, PersistWriteHook, PersistWriterFn, persist_backoff,
@@ -51,8 +52,15 @@ pub use pinyin::{
     pinyin_segmentations_with_scores,
 };
 pub use stats::{DoubleRingBuffer, INPUT_LOG_MAX_LEN, InputLogSnapshot, LastCandidatesSnapshot};
+pub use trie_rescorer::{
+    CPU_MAX_CANDIDATES, CPU_MAX_TRIE_NODES, GPU_MAX_CANDIDATES, GPU_MAX_TRIE_NODES,
+    MAX_CACHED_INTERNAL_NODES, RescoreOutcome, RescoreProposal, SpeculativeTrieCache,
+    TrieCancelledError, f16_to_f32, f32_to_f16, gather_mixed_proposals, gather_pure_proposals,
+    max_candidates_for_backend, max_trie_nodes_for_backend, mode_d_supported, rescore_and_fuse,
+};
 pub use user_lexicon::{
-    BoostableCandidate, PersistSnapshot, UserLexicon, UserWordHit, normalize_learned_word,
+    BoostableCandidate, PROMPT_HIGH_FREQ_HOMOPHONE_THRESHOLD, PROMPT_HIGH_FREQ_MIN_COUNT,
+    PROMPT_MIN_COUNT, PersistSnapshot, UserLexicon, UserWordHit, normalize_learned_word,
 };
 pub use utf8::{align_utf8_token_start, is_utf8_continuation_byte};
 

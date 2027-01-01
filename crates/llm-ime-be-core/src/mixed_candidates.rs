@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::candidates::{RankedCandidate, dict_path_margin, promote_homophone};
 use crate::dict::Dict;
 use crate::english::EnglishLexicon;
 use crate::mixed_input::{MixedSegment, MixedSplit, MixedSplitKind};
-use crate::pinyin::PinyinSegmentation;
+use crate::pinyin::{PinyinSegmentation, SegmentationKind};
 use crate::user_lexicon::UserLexicon;
 
 const MAX_MIXED_CANDIDATES: usize = 60;
@@ -199,22 +199,90 @@ fn plan_run(seg: &MixedSegment, seg_index: usize, env: &MixedEnv<'_>, use_model:
         return plan;
     };
     plan.syllables = syllables;
-    plan.dict_word = dict_sentence(env.dict, &plan.syllables, env.lexicon);
-    if !plan.dict_word.is_empty() {
-        let mut preedit = String::new();
-        for (i, group) in segs[0].groups.iter().enumerate() {
-            if i > 0 {
-                preedit.push(' ');
-            }
-            preedit.push_str(&group[0].key);
+
+    // Collect K-best whole-segment dictionary paths across primary and non-corrected
+    // alternative segmentations so full-span mixed combinations (e.g. `...极限不再nvidia`
+    // AND `...极限不在nvidia`) are available for Mode D whole-string batched rescoring.
+    let mut preedit_primary = String::new();
+    for (i, group) in segs[0].groups.iter().enumerate() {
+        if i > 0 {
+            preedit_primary.push(' ');
         }
-        plan.covering.push(dict_candidate(
-            &seg.text,
-            &plan.syllables,
-            &plan.dict_word,
-            &preedit,
+        preedit_primary.push_str(&group[0].key);
+    }
+
+    let primary_paths = env.dict.segment_sentence_k(&plan.syllables, 1, None, env.lexicon);
+    if let Some(first_path) = primary_paths.first() {
+        plan.dict_word = first_path.words.concat();
+    }
+
+    let mut ranked_paths: Vec<(String, Vec<String>, String, f64)> = Vec::new();
+    for path in primary_paths {
+        ranked_paths.push((
+            path.words.concat(),
+            path.syllables,
+            preedit_primary.clone(),
+            path.cost,
         ));
     }
+    for alt_seg in segs.iter().skip(1) {
+        if alt_seg.kind == SegmentationKind::Corrected {
+            continue;
+        }
+        let mut alt_syll = Vec::with_capacity(alt_seg.groups.len());
+        let mut alt_preedit = String::new();
+        let mut ok = true;
+        for (i, g) in alt_seg.groups.iter().enumerate() {
+            let Some(first) = g.first() else {
+                ok = false;
+                break;
+            };
+            if first.ind.is_empty() {
+                ok = false;
+                break;
+            }
+            if i > 0 {
+                alt_preedit.push(' ');
+            }
+            alt_preedit.push_str(&first.key);
+            alt_syll.push(first.ind.clone());
+        }
+        if !ok || alt_syll.is_empty() {
+            continue;
+        }
+        for path in env.dict.segment_sentence_k(&alt_syll, 1, None, env.lexicon) {
+            ranked_paths.push((
+                path.words.concat(),
+                path.syllables,
+                alt_preedit.clone(),
+                path.cost,
+            ));
+        }
+    }
+
+    // Keep `plan.dict_word` pinned at rank 0 (score 0.99) for strict dict-only parity,
+    // followed by deduplicated alternative K-best paths ordered by dictionary cost.
+    ranked_paths.sort_by(|a, b| {
+        let a_is_primary = a.0 == plan.dict_word;
+        let b_is_primary = b.0 == plan.dict_word;
+        b_is_primary
+            .cmp(&a_is_primary)
+            .then_with(|| a.3.total_cmp(&b.3))
+    });
+    let mut seen_covering: HashSet<String> = HashSet::new();
+    for (word, sylls, preedit, _cost) in ranked_paths {
+        if word.is_empty() || !seen_covering.insert(word.clone()) {
+            continue;
+        }
+        let rank = plan.covering.len();
+        let mut cand = dict_candidate(&seg.text, &sylls, &word, &preedit);
+        cand.score = (0.99 - rank as f64 * 0.005).max(0.95);
+        plan.covering.push(cand);
+        if plan.covering.len() >= 4 {
+            break;
+        }
+    }
+
     if !use_model {
         return plan;
     }
@@ -224,13 +292,12 @@ fn plan_run(seg: &MixedSegment, seg_index: usize, env: &MixedEnv<'_>, use_model:
             continue;
         }
         if is_covering(&cand, plan.syllables.len()) {
-            if !plan.dict_word.is_empty() && cand.word == plan.dict_word {
-                let dict_entry = &mut plan.covering[0];
-                if dict_entry.model_prob.is_none() && cand.model_prob.is_some() {
-                    dict_entry.model_prob = cand.model_prob;
+            if let Some(existing) = plan.covering.iter_mut().find(|c| c.word == cand.word) {
+                if existing.model_prob.is_none() && cand.model_prob.is_some() {
+                    existing.model_prob = cand.model_prob;
                 }
-                if !dict_entry.model_sentence && cand.model_sentence {
-                    dict_entry.model_sentence = true;
+                if !existing.model_sentence && cand.model_sentence {
+                    existing.model_sentence = true;
                 }
             } else {
                 plan.covering.push(cand);

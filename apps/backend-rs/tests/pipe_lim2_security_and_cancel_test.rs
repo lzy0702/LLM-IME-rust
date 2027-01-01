@@ -751,8 +751,8 @@ async fn deferred_trust_fn_runs_only_after_first_read_and_applies_to_first_messa
 }
 
 #[cfg(windows)]
-#[test]
-fn windows_lim2_acl_has_no_wd_exact_appcontainer_mask_and_rejects_second_instance() {
+#[tokio::test]
+async fn windows_lim2_acl_has_no_wd_exact_appcontainer_mask_and_rejects_second_instance() {
     use llm_ime_backend::pipe::{
         build_lim2_pipe_sddl, build_lim2_pipe_security_descriptor, create_lim2_pipe_server,
     };

@@ -5,10 +5,12 @@ use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use indexmap::IndexSet;
 use serde_json::Value;
 
 use crate::char_index::CharIndex;
-use crate::dict::Dict;
+use crate::dict::{Dict, SyllableLattice};
+use crate::pinyin::{PinyinOptions, pinyin_segmentations};
 
 pub const STACK_B_MAX: f64 = 0.5;
 pub const STACK_C_MAX: u32 = 100;
@@ -17,6 +19,9 @@ pub const NGRAM_MAX_CTX_CHARS: usize = 3;
 pub const NGRAM_MAX_PER_CTX: usize = 8;
 pub const NGRAM_MAX_PAIRS: usize = 4096;
 pub const MAX_WORD_COUNT: usize = 16_384;
+pub const PROMPT_MIN_COUNT: u32 = 3;
+pub const PROMPT_HIGH_FREQ_HOMOPHONE_THRESHOLD: f64 = 500_000.0;
+pub const PROMPT_HIGH_FREQ_MIN_COUNT: u32 = 8;
 
 /// Trait implemented by candidate types that support `UserLexicon::apply_ngram_boost`.
 pub trait BoostableCandidate {
@@ -100,6 +105,50 @@ fn compare_joined_key(a_ctx: &str, a_next: &str, b_ctx: &str, b_next: &str) -> O
 
 fn ngram_pair_count(ngrams: &HashMap<String, HashMap<String, u32>>) -> usize {
     ngrams.values().map(HashMap::len).sum()
+}
+
+fn shadows_high_freq_static_word(word: &str, dict: &Dict, ci: &CharIndex) -> bool {
+    if dict.is_empty() {
+        return false;
+    }
+    let readings = ci.trans(word);
+    if readings.len() < 2 || readings.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let fuzzy_op = PinyinOptions {
+        fuzzy: true,
+        jianpin: false,
+        auto_correct: false,
+        shuangpin: false,
+    };
+    let primary: Vec<String> = readings.iter().map(|g| g[0].clone()).collect();
+    let mut lattice: SyllableLattice = Vec::with_capacity(readings.len());
+    let mut has_alt = false;
+    for group in &readings {
+        let mut set = IndexSet::new();
+        for py in group {
+            set.insert(py.clone());
+            for seg in pinyin_segmentations(py, &fuzzy_op) {
+                if seg.groups.len() == 1 {
+                    for alt in &seg.groups[0] {
+                        if !alt.ind.is_empty() {
+                            set.insert(alt.ind.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if set.len() > 1 {
+            has_alt = true;
+        }
+        lattice.push(set);
+    }
+    let lattice_opt = if has_alt { Some(&lattice) } else { None };
+    let hits = dict.lookup_words(&primary, 16, lattice_opt, None);
+    hits.iter().any(|entry| {
+        entry.syllables.len() == readings.len()
+            && entry.freq >= PROMPT_HIGH_FREQ_HOMOPHONE_THRESHOLD
+    })
 }
 
 fn write_json_string(out: &mut String, s: &str) {
@@ -235,6 +284,49 @@ impl UserLexicon {
         let mut out = Vec::new();
         for (word, _) in sorted {
             if self.v2_enabled && dict.contains_word(word) {
+                continue;
+            }
+            out.push(word.to_string());
+            if out.len() >= cap {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Clean system-prompt word projection (Phase B / Prompt P2-P3):
+    /// - When `v2_enabled == false`, preserves legacy `build_prompt_words(dict, cap)` behavior.
+    /// - When `v2_enabled == true`, excludes static dictionary words, requires `count >= 3`,
+    ///   and raises the threshold to `count >= 8` when `word` is completely homophonous with a
+    ///   very high-frequency static word (`freq >= 500_000`) so low-count typos do not pollute
+    ///   the LLM's orthographic prior while genuine high-count user proper nouns survive.
+    pub fn build_clean_prompt_words(
+        &self,
+        dict: &Dict,
+        ci: &CharIndex,
+        cap: usize,
+    ) -> Vec<String> {
+        if !self.v2_enabled {
+            return self.build_prompt_words(dict, cap);
+        }
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut sorted: Vec<(&str, u32)> = self
+            .counts
+            .iter()
+            .map(|(w, &c)| (w.as_str(), c))
+            .collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
+        let mut out = Vec::new();
+        for (word, count) in sorted {
+            if count < PROMPT_MIN_COUNT {
+                continue;
+            }
+            if dict.contains_word(word) {
+                continue;
+            }
+            if count < PROMPT_HIGH_FREQ_MIN_COUNT && shadows_high_freq_static_word(word, dict, ci) {
                 continue;
             }
             out.push(word.to_string());

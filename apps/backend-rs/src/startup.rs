@@ -370,6 +370,7 @@ pub fn run_backend_main() -> ExitCode {
         model_path: model_path.clone(),
         resolved_device,
         context_size: settings.context_size,
+        context_slots: settings.context_slots,
         threads: 0,
     }) {
         Ok(eng) => eng,

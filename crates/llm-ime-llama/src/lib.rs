@@ -12,7 +12,11 @@ pub use device::{
     enumerate_statuses_from_registry, last_prepared_preference, prepare_device_env,
     resolve_and_pin_device, resolve_device_from_registry,
 };
-pub use engine::{LlamaEngine, LlamaEngineOptions, eval_next_chunked};
+pub use engine::{
+    INTERNAL_TOTAL_SEQ_SLOTS, LlamaEngine, LlamaEngineOptions, MAX_UNIFIED_KV_CELLS,
+    TRANSIENT_BRANCH_KV_HEADROOM, compute_unified_kv_cells, eval_next_chunked,
+    validate_trie_batch_spec,
+};
 
 /// Layout snapshot of the 3 by-value C ABI structs in the private `ffi` module,
 /// exposed strictly for compile/integration-time ABI verification.

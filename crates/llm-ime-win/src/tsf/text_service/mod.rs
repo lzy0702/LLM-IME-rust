@@ -19,13 +19,14 @@ use llm_ime_fe_core::{
     query_advanced_special_candidates, should_preserve_candidate_window,
 };
 use windows::Win32::Foundation::{E_FAIL, HWND};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::TextServices::{
     ITfCompartmentEventSink, ITfCompositionSink, ITfContext, ITfDisplayAttributeProvider,
-    ITfFnConfigure, ITfFnGetPreferredTouchKeyboardLayout, ITfFunctionProvider, ITfKeyEventSink,
-    ITfLangBarItemButton, ITfLangBarItemSink, ITfSource, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfTextLayoutSink,
-    ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink, ITfUIElement, ITfUIElementMgr,
-    TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_TEXT, TF_LBI_TOOLTIP,
+    ITfDocumentMgr, ITfFnConfigure, ITfFnGetPreferredTouchKeyboardLayout, ITfFunctionProvider,
+    ITfKeyEventSink, ITfLangBarItemButton, ITfLangBarItemSink, ITfSource,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
+    ITfTextLayoutSink, ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink, ITfUIElement,
+    ITfUIElementMgr, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_TEXT, TF_LBI_TOOLTIP,
 };
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows_core::{BOOL, ComObject, Error, IUnknown, IUnknownImpl, InRef, Interface, Result, implement};
@@ -46,6 +47,23 @@ use crate::ui::uiless_element::CandidateUiElement;
 pub const WM_CANDIDATE_LAYOUT: u32 = WM_APP + 42;
 
 pub(crate) const TF_INVALID_COOKIE: u32 = u32::MAX;
+
+/// Derives a deterministic per-focus backend session identifier from the current
+/// process ID and the canonical COM `IUnknown` identity of `doc_mgr`
+/// (`"tsf-{pid}-{addr:x}"`, or `"tsf-{pid}"` when no `ITfDocumentMgr` is active).
+pub fn derive_focus_session_id(doc_mgr: Option<&ITfDocumentMgr>) -> String {
+    let pid = unsafe { GetCurrentProcessId() };
+    if let Some(dm) = doc_mgr {
+        let addr = dm
+            .cast::<IUnknown>()
+            .map(|u| u.as_raw() as usize)
+            .unwrap_or_else(|_| dm.as_raw() as usize);
+        if addr != 0 {
+            return format!("tsf-{pid}-{addr:x}");
+        }
+    }
+    format!("tsf-{pid}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSelect {
@@ -84,6 +102,7 @@ pub(crate) struct TsfHandles {
     pub langbar_item_sink: Option<ITfLangBarItemSink>,
     pub ui_element_mgr: Option<ITfUIElementMgr>,
     pub candidate_ui_element: Option<ComObject<CandidateUiElement>>,
+    pub active_session_id: String,
 }
 
 /// 14-interface TSF Text Service implementing `ITfTextInputProcessorEx` with
@@ -212,6 +231,39 @@ impl TextService {
 
     pub fn pipe_path(&self) -> &str {
         &self.pipe_path
+    }
+
+    pub fn active_session_id(&self) -> Option<String> {
+        self.tsf.get().ok().and_then(|cell| {
+            let tsf = cell.borrow();
+            if tsf.active_session_id.is_empty() {
+                None
+            } else {
+                Some(tsf.active_session_id.clone())
+            }
+        })
+    }
+
+    pub(crate) fn sync_focus_session(&self, doc_mgr: Option<&ITfDocumentMgr>) {
+        let next_sid = derive_focus_session_id(doc_mgr);
+        let changed = match self.tsf.get() {
+            Ok(tsf_cell) => {
+                let mut tsf = tsf_cell.borrow_mut();
+                if tsf.active_session_id == next_sid {
+                    false
+                } else {
+                    tsf.active_session_id = next_sid.clone();
+                    true
+                }
+            }
+            Err(_) => return,
+        };
+        if changed {
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_ref() {
+                w.switch_session(next_sid, true);
+            }
+        }
     }
 
     pub fn current_generation(&self) -> u64 {

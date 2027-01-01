@@ -204,11 +204,12 @@ pub(crate) fn activate_ex(
         let _ = unsafe { lb.AddItem(&item) };
     }
 
-    // Initialize focused context layout sink if one is already focused.
+    // Initialize focused context layout sink and per-focus session if one is already focused.
     if let Ok(doc_mgr) = unsafe { thread_mgr.GetFocus() } {
         if let Ok(ctx) = unsafe { doc_mgr.GetTop() } {
             update_text_layout_sink(this, Some(&ctx));
         }
+        service.sync_focus_session(Some(&doc_mgr));
     }
 
     service.notify_langbar_sink();
@@ -251,10 +252,12 @@ pub(crate) fn deactivate(this: &TextService_Impl) -> Result<()> {
     }
 
     // Restore original CONVERSIONMODE and unadvise TSF sinks.
+    // Unadvise our compartment sinks FIRST so restoring CONVERSIONMODE does not
+    // re-enter `OnChange` and flip `input.ascii_mode` during deactivation.
     let thread_mgr = service.tsf.get()?.borrow().thread_mgr.clone();
     if let Some(tm) = thread_mgr.as_ref() {
-        compartments::restore_conversion_mode(service, tm, tid);
         compartments::unadvise_compartments(service, tm);
+        compartments::restore_conversion_mode(service, tm, tid);
 
         if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
             unregister_preserved_key(&km);
@@ -403,13 +406,17 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 .and_then(|dm| unsafe { dm.GetTop() }.ok());
             update_text_layout_sink(self, next_ctx.as_ref());
 
-            if let (Some(focus), Some(prev)) = (pdimfocus.as_ref(), pdimprevfocus.as_ref()) {
-                if !same_document_mgr(focus, prev) {
-                    self.cancel_input();
-                    return Ok(());
-                }
+            let switched_between_distinct_docs =
+                match (pdimfocus.as_ref(), pdimprevfocus.as_ref()) {
+                    (Some(focus), Some(prev)) => !same_document_mgr(focus, prev),
+                    _ => false,
+                };
+            if switched_between_distinct_docs {
+                self.cancel_input();
+            } else {
+                self.preserve_input_across_context_change();
             }
-            self.preserve_input_across_context_change();
+            self.sync_focus_session(pdimfocus.as_ref());
             Ok(())
         })
     }
@@ -434,13 +441,15 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         com_try!({
             let tm = self.tsf.get()?.borrow().thread_mgr.clone();
-            if let Some(thread_mgr) = tm {
-                if let Ok(dm) = unsafe { thread_mgr.GetFocus() } {
-                    if let Ok(ctx) = unsafe { dm.GetTop() } {
-                        update_text_layout_sink(self, Some(&ctx));
-                    }
+            let focused_dm = tm
+                .as_ref()
+                .and_then(|thread_mgr| unsafe { thread_mgr.GetFocus() }.ok());
+            if let Some(dm) = focused_dm.as_ref() {
+                if let Ok(ctx) = unsafe { dm.GetTop() } {
+                    update_text_layout_sink(self, Some(&ctx));
                 }
             }
+            self.sync_focus_session(focused_dm.as_ref());
             let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(w) = guard.as_ref() {
                 w.request_settings();

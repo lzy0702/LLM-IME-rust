@@ -57,7 +57,7 @@ fn backend_defaults_differ_from_frontend_charset() {
     assert_eq!(be.device, DevicePreference::Auto);
     assert_eq!(be.model, "");
     assert_eq!(be.context_size, 4096);
-    assert_eq!(be.context_slots, 1);
+    assert_eq!(be.context_slots, 4);
     assert!(!be.fuzzy);
     assert!(be.jianpin);
     assert!(be.auto_correct);
@@ -326,14 +326,17 @@ fn settings_clamp64_overflow_and_strict_http_patch_validation() {
     s.apply_backend_patch(&clear);
     assert_eq!(s.model, "");
 
-    // contextSlots != 1 rejected with required message.
-    let err =
-        BackendSettingsPatch::validate_http_strict(&json!({"contextSlots": 2}), Some(&catalog))
-            .expect_err("contextSlots=2 must be rejected");
-    assert!(
-        err.contains("contextSlots 当前固定为 1"),
-        "unexpected error: {err}"
-    );
+    // contextSlots in 1..=8 are all accepted and applied cleanly.
+    for slots in 1u8..=8 {
+        let p = BackendSettingsPatch::validate_http_strict(
+            &json!({"contextSlots": slots}),
+            Some(&catalog),
+        )
+        .unwrap_or_else(|e| panic!("contextSlots={slots} should be valid: {e}"));
+        assert_eq!(p.context_slots, Some(slots));
+        s.apply_backend_patch(&p);
+        assert_eq!(s.context_slots, slots);
+    }
 
     // Invalid payloads rejected.
     for bad in [

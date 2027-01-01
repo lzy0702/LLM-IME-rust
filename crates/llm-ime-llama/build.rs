@@ -11,6 +11,8 @@ const CANDIDATE_BUILD_DIRS: &[&str] = &[
 const LIB_SUBDIRS: &[&str] = &[
     "src/Release",
     "ggml/src/Release",
+    "src",
+    "ggml/src",
     "bin/Release",
     "Release",
     "lib",
