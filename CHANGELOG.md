@@ -31,6 +31,7 @@
 - **Mode D 树状注意力重排与多槽上下文**：新增基于 KV 多槽的树状注意力候选重排与上下文管理，Web `/admin` 开放 `contextSlots`（1–8）调节，并修复 Electron/Chromium 组合态光标跟随问题。
 - **CI 与工具链修复**：修复 Rust 1.100+ 下 `LlmIme.dll` 误导出 `DllMain` 的问题；补充 3 层端到端键击延迟与能耗评测套件（`scripts/bench`）。
 - **文档更新**：同步更新 `README.md`、`docs/roadmap.md` 等文档并移除过时的原作者归属链接。
+- **macOS Apple Silicon (`arm64`) 分支 (`feat/macos-arm64`)**：新增 `apps/ime-mac`（IMKit Swift 输入法前端）、`crates/llm-ime-mac-ffi`、Metal 推理、多槽上下文支持，以及同步修复 `scripts/mac/gen-dict-mac.mjs` 多音字分读音权重缩放。
 
 ## [0.9.2] - 2026-12-18
 

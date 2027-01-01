@@ -82,6 +82,48 @@ for (const w of words) {
   }
 }
 
+// 8105.dict.yaml 分读音权重：用于按比例缩放多音字不同读音的单字语料词频。
+const py8105Path = path.join(assetsDir, "pinyin/8105.dict.yaml");
+const py8105Weights = new Map();
+const py8105Max = new Map();
+for (const rawLine of readFileSync(py8105Path, "utf-8").split("\n")) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith("#")) continue;
+  const parts = line.split("\t");
+  if (parts.length < 2) continue;
+  const ch = parts[0].trim();
+  const py = norm(parts[1].trim());
+  if (cpLen(ch) !== 1 || !isPy(py)) continue;
+  const parsed = parts.length >= 3 ? Number(parts[2].trim()) : 0;
+  const weight = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  let readingMap = py8105Weights.get(ch);
+  if (!readingMap) {
+    readingMap = new Map();
+    py8105Weights.set(ch, readingMap);
+  }
+  const prev = readingMap.get(py) ?? 0;
+  if (!readingMap.has(py) || weight > prev) {
+    readingMap.set(py, weight);
+  }
+  const prevMax = py8105Max.get(ch) ?? 0;
+  if (weight > prevMax) {
+    py8105Max.set(ch, weight);
+  }
+}
+
+const singleCharFreq = (ch, py) => {
+  const baseFreq = wordFreq.get(ch) ?? 0;
+  if (baseFreq <= 0) return 0;
+  const readingMap = py8105Weights.get(ch);
+  if (!readingMap) return baseFreq;
+  if (!readingMap.has(py)) return 1;
+  const maxW = py8105Max.get(ch) ?? 0;
+  if (maxW <= 0) return baseFreq;
+  const w = readingMap.get(py) ?? 0;
+  if (w >= maxW) return baseFreq;
+  return Math.max(1, Math.round(baseFreq * (w / maxW)));
+};
+
 const rows = [];
 let nWords = 0;
 for (const w of words) {
@@ -122,7 +164,7 @@ chars.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
 let nChars = 0;
 for (const [, , ch, readings] of chars) {
   for (const py of new Set(readings)) {
-    rows.push(`${ch}\t${py}\t${wordFreq.get(ch) ?? 0}`);
+    rows.push(`${ch}\t${py}\t${singleCharFreq(ch, py)}`);
   }
   nChars++;
 }
@@ -130,7 +172,7 @@ for (const [, , ch, readings] of chars) {
 const header = [
   "# llm-ime static dictionary (macOS staged build from committed word_freq.tsv + pinyin-pro)",
   "# columns: word <TAB> pinyin (space-separated syllables, v convention: ü->v) <TAB> corpus frequency (0 = unknown)",
-  "# frequency: apps/server/assets/dict/word_freq.tsv (webdict CC BY-SA 3.0 + jieba MIT)",
+  "# frequency: apps/server/assets/dict/word_freq.tsv (webdict CC BY-SA 3.0 + jieba MIT) + 8105.dict.yaml per-reading polyphone scaling",
   "# regenerate: node scripts/mac/gen-dict-mac.mjs <staged_dict_dir>",
 ];
 
