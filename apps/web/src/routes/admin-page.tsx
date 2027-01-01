@@ -33,6 +33,9 @@ const DEFAULT_FONT_SIZE = 14
 const MIN_CONTEXT_SIZE = 1024
 const MAX_CONTEXT_SIZE = 8192
 const DEFAULT_CONTEXT_SIZE = 4096
+const MIN_CONTEXT_SLOTS = 1
+const MAX_CONTEXT_SLOTS = 8
+const DEFAULT_CONTEXT_SLOTS = 4
 
 const charsetOptions = [
   { value: "off", label: "关闭" },
@@ -166,6 +169,9 @@ export function AdminPage() {
   const [contextSizeInput, setContextSizeInput] = useState(
     String(DEFAULT_CONTEXT_SIZE)
   )
+  const [contextSlotsInput, setContextSlotsInput] = useState(
+    String(DEFAULT_CONTEXT_SLOTS)
+  )
   const [devices, setDevices] = useState<DeviceStatus[] | null>(null)
   const [deviceEnvPath, setDeviceEnvPath] = useState<string | null>(null)
   const [restartScriptPath, setRestartScriptPath] = useState<string | null>(null)
@@ -220,6 +226,7 @@ export function AdminPage() {
       setPageSizeInput(String(next.pageSize))
       setFontSizeInput(String(next.fontSize))
       setContextSizeInput(String(next.contextSize ?? DEFAULT_CONTEXT_SIZE))
+      setContextSlotsInput(String(next.contextSlots ?? DEFAULT_CONTEXT_SLOTS))
     } catch (requestError) {
       setError(getErrorMessage(requestError))
     }
@@ -279,6 +286,7 @@ export function AdminPage() {
       setPageSizeInput(String(next.pageSize))
       setFontSizeInput(String(next.fontSize))
       setContextSizeInput(String(next.contextSize ?? DEFAULT_CONTEXT_SIZE))
+      setContextSlotsInput(String(next.contextSlots ?? DEFAULT_CONTEXT_SLOTS))
       setNotice("设置已保存并立即生效")
       if (patch.device !== undefined) {
         const deviceSync = result.deviceSync
@@ -374,6 +382,21 @@ export function AdminPage() {
       void save({ contextSize: next })
     }
   }, [contextSizeInput, settings?.contextSize, save])
+
+  const submitContextSlots = useCallback(() => {
+    const parsed = Number.parseInt(contextSlotsInput, 10)
+    const current = settings?.contextSlots ?? DEFAULT_CONTEXT_SLOTS
+    if (!Number.isFinite(parsed)) {
+      setContextSlotsInput(String(current))
+      return
+    }
+
+    const next = Math.min(MAX_CONTEXT_SLOTS, Math.max(MIN_CONTEXT_SLOTS, parsed))
+    setContextSlotsInput(String(next))
+    if (next !== current) {
+      void save({ contextSlots: next })
+    }
+  }, [contextSlotsInput, settings?.contextSlots, save])
 
   // 应用已保存设置（设备偏好、上下文）并重启后端：POST 后旧进程自行退出，新进程按启动配置加载模型，
   // 这里轮询 /api/status 直到新进程就绪（readyAt 前进），再整体刷新。
@@ -762,18 +785,19 @@ export function AdminPage() {
               <section className="space-y-3">
                 <SectionTitle
                   title="推理上下文"
-                  description="上下文长度由后端启动时加载引擎，修改并保存后需重启后端生效；槽数固定为 1。"
+                  description="上下文长度与槽数由后端启动时加载引擎，修改并保存后需重启后端生效。"
                 />
                 <SettingRow
                   label="上下文长度"
                   hint={`引擎上下文窗口（token），范围 ${MIN_CONTEXT_SIZE}–${MAX_CONTEXT_SIZE}`}
                   control={
                     <Input
+                      aria-label="上下文长度"
                       type="number"
                       min={MIN_CONTEXT_SIZE}
                       max={MAX_CONTEXT_SIZE}
                       value={contextSizeInput}
-                      disabled={!settings}
+                      disabled={!settings || isSaving || isRestarting}
                       onChange={(event) =>
                         setContextSizeInput(event.target.value)
                       }
@@ -789,13 +813,25 @@ export function AdminPage() {
                 />
                 <SettingRow
                   label="上下文槽数"
-                  hint="当前引擎为单序列实现，该选项暂不生效（固定为 1）"
+                  hint={`多窗口独立常驻上下文槽数，范围 ${MIN_CONTEXT_SLOTS}–${MAX_CONTEXT_SLOTS}（默认 ${DEFAULT_CONTEXT_SLOTS}）；总 KV 池上限 32768 token，超出时自动按槽数收窄单槽长度`}
                   control={
                     <Input
-                      aria-label="上下文槽数（固定为 1）"
-                      value="1"
-                      readOnly
-                      disabled
+                      aria-label="上下文槽数"
+                      type="number"
+                      min={MIN_CONTEXT_SLOTS}
+                      max={MAX_CONTEXT_SLOTS}
+                      step={1}
+                      value={contextSlotsInput}
+                      disabled={!settings || isSaving || isRestarting}
+                      onChange={(event) =>
+                        setContextSlotsInput(event.target.value)
+                      }
+                      onBlur={submitContextSlots}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.currentTarget.blur()
+                        }
+                      }}
                       className="w-20 text-center"
                     />
                   }
@@ -836,7 +872,7 @@ export function AdminPage() {
                       应用并重启后端
                     </Button>
                     <p className="text-xs text-muted-foreground">
-                      重启后按最新保存的设置（设备偏好、模型、上下文长度；槽数固定为 1）重新加载模型。
+                      重启后按最新保存的设置（设备偏好、模型、上下文长度与槽数）重新加载模型。
                     </p>
                   </div>
                 )
@@ -982,7 +1018,7 @@ export function AdminPage() {
                       应用并重启后端
                     </Button>
                     <p className="text-xs text-muted-foreground">
-                      重启后按最新保存的设置（设备偏好、模型、上下文长度；槽数固定为 1）重新加载模型。
+                      重启后按最新保存的设置（设备偏好、模型、上下文长度与槽数）重新加载模型。
                     </p>
                   </div>
                 )

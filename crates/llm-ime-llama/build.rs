@@ -60,6 +60,19 @@ fn main() {
             };
             if search.is_dir() {
                 println!("cargo:rustc-link-search=native={}", search.display());
+                for lib_name in [
+                    "llama.lib",
+                    "ggml.lib",
+                    "ggml-base.lib",
+                    "libllama.a",
+                    "libggml.a",
+                    "libggml-base.a",
+                ] {
+                    let lib_path = search.join(lib_name);
+                    if lib_path.is_file() {
+                        println!("cargo:rerun-if-changed={}", lib_path.display());
+                    }
+                }
             }
         }
     } else {

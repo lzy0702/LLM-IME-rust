@@ -385,6 +385,55 @@ mod config_resolve {
             .unwrap_or(settings.device)
     }
 
+    fn parse_env_i64_saturating(raw: &str) -> Option<i64> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(v) = trimmed.parse::<i64>() {
+            return Some(v);
+        }
+        if let Ok(v) = trimmed.parse::<u64>() {
+            return Some(v.min(i64::MAX as u64) as i64);
+        }
+        if let Ok(v) = trimmed.parse::<f64>()
+            && !v.is_nan()
+        {
+            if v >= i64::MAX as f64 {
+                return Some(i64::MAX);
+            } else if v <= i64::MIN as f64 {
+                return Some(i64::MIN);
+            } else {
+                return Some(v as i64);
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_effective_context<F>(
+        settings: &BackendSettings,
+        env_lookup: &F,
+    ) -> (u32, u8)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let context_size = non_empty(env_lookup, "LLM_IME_CTX")
+            .and_then(|v| parse_env_i64_saturating(&v))
+            .or_else(|| {
+                non_empty(env_lookup, "LLM_IME_CONTEXT_SIZE")
+                    .and_then(|v| parse_env_i64_saturating(&v))
+            })
+            .map(|n| n.clamp(1024, 8192) as u32)
+            .unwrap_or(settings.context_size);
+
+        let context_slots = non_empty(env_lookup, "LLM_IME_SLOTS")
+            .and_then(|v| parse_env_i64_saturating(&v))
+            .map(|n| n.clamp(1, 8) as u8)
+            .unwrap_or(settings.context_slots);
+
+        (context_size, context_slots)
+    }
+
     pub(super) fn is_safe_model_leaf(id: &str) -> bool {
         !id.is_empty()
             && id != "."
@@ -554,8 +603,8 @@ pub fn run_backend_main() -> ExitCode {
     use config_resolve::resolve_unix_pipe_override;
     use config_resolve::{
         non_empty, resolve_assets_dir, resolve_bundled_model_dir, resolve_data_dir,
-        resolve_effective_device, resolve_host_and_port, resolve_startup_model_path,
-        resolve_user_words_path, resolve_web_dist_dir,
+        resolve_effective_context, resolve_effective_device, resolve_host_and_port,
+        resolve_startup_model_path, resolve_user_words_path, resolve_web_dist_dir,
     };
 
     // Step 1: Wait for previous backend instance if requested (and clear LLM_IME_WAIT_PID).
@@ -605,6 +654,8 @@ pub fn run_backend_main() -> ExitCode {
     };
 
     let effective_device = resolve_effective_device(&settings, &env_lookup);
+    let (effective_context_size, effective_context_slots) =
+        resolve_effective_context(&settings, &env_lookup);
     prepare_device_env(effective_device);
     let backend_guard = Arc::new(LlamaBackendGuard::init());
     let resolved_device = resolve_and_pin_device(&backend_guard, effective_device);
@@ -612,8 +663,8 @@ pub fn run_backend_main() -> ExitCode {
     let engine = match LlamaEngine::load(LlamaEngineOptions {
         model_path: model_path.clone(),
         resolved_device,
-        context_size: settings.context_size,
-        context_slots: settings.context_slots,
+        context_size: effective_context_size,
+        context_slots: effective_context_slots,
         threads: 0,
     }) {
         Ok(eng) => eng,
@@ -876,9 +927,10 @@ mod tests {
 
     use super::config_resolve::{
         load_startup_catalog_for_os, resolve_assets_dir, resolve_data_dir,
-        resolve_data_dir_for_os, resolve_effective_device, resolve_host_and_port,
-        resolve_pipe_name, resolve_startup_model_path, resolve_startup_model_path_for_os,
-        resolve_unix_pipe_override, resolve_user_words_path, resolve_web_dist_dir,
+        resolve_data_dir_for_os, resolve_effective_context, resolve_effective_device,
+        resolve_host_and_port, resolve_pipe_name, resolve_startup_model_path,
+        resolve_startup_model_path_for_os, resolve_unix_pipe_override, resolve_user_words_path,
+        resolve_web_dist_dir,
     };
 
     fn map_lookup<'a>(map: &'a HashMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
@@ -1003,14 +1055,61 @@ mod tests {
             Some("/tmp/from_pipe.sock".to_owned())
         );
 
-        // Explicit process env overrides settings.device loaded from disk
+        // Explicit process env overrides settings.device / context_size / context_slots loaded from disk
         let settings = BackendSettings {
             device: DevicePreference::Cpu,
+            context_size: 2048,
+            context_slots: 2,
             ..BackendSettings::default()
         };
         assert_eq!(
             resolve_effective_device(&settings, &map_lookup(&empty)),
             DevicePreference::Cpu
+        );
+        assert_eq!(
+            resolve_effective_context(&settings, &map_lookup(&empty)),
+            (2048, 2)
+        );
+        assert_eq!(
+            resolve_effective_context(
+                &settings,
+                &map_lookup(&HashMap::from([
+                    ("LLM_IME_CONTEXT_SIZE", "6144"),
+                    ("LLM_IME_SLOTS", "6"),
+                ]))
+            ),
+            (6144, 6)
+        );
+        assert_eq!(
+            resolve_effective_context(
+                &settings,
+                &map_lookup(&HashMap::from([
+                    ("LLM_IME_CTX", "4096"),
+                    ("LLM_IME_CONTEXT_SIZE", "8192"),
+                    ("LLM_IME_SLOTS", "8"),
+                ]))
+            ),
+            (4096, 8)
+        );
+        assert_eq!(
+            resolve_effective_context(
+                &settings,
+                &map_lookup(&HashMap::from([
+                    ("LLM_IME_CTX", "128"),
+                    ("LLM_IME_SLOTS", "99"),
+                ]))
+            ),
+            (1024, 8)
+        );
+        assert_eq!(
+            resolve_effective_context(
+                &settings,
+                &map_lookup(&HashMap::from([
+                    ("LLM_IME_CTX", "not-a-number"),
+                    ("LLM_IME_SLOTS", "0"),
+                ]))
+            ),
+            (2048, 1)
         );
         assert_eq!(
             resolve_effective_device(

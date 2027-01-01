@@ -18,6 +18,20 @@ use llm_ime_proto::BackendSettings;
 
 const SLOT_SNAP_MAGIC: &[u8; 8] = b"MSLOTKV1";
 
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Debug, Default)]
 struct EngineTelemetry {
     build_ime_calls: Vec<(String, String)>,
@@ -523,7 +537,7 @@ impl InferenceEngine for MultiSlotTrieTestEngine {
     }
 }
 
-fn build_test_assets() -> (Arc<LinguisticAssets>, PathBuf) {
+fn build_test_assets() -> (Arc<LinguisticAssets>, TempDirGuard) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -635,7 +649,7 @@ fn build_test_assets() -> (Arc<LinguisticAssets>, PathBuf) {
         CharsetConverter::empty(),
         english,
     ));
-    (assets, dir)
+    (assets, TempDirGuard(dir))
 }
 
 fn register_vocabulary(eng: &mut MultiSlotTrieTestEngine) {
@@ -769,7 +783,7 @@ fn prompt_p2_p3_clean_user_words_and_think_leak_guard() {
 
     // Persist user-words fixture and verify `BackendCore::new` formats with `、` (no ASCII spaces in list)
     // and activates the `<think>` leak guard when `<think>` probability > 0.05!
-    let uw_path = temp_dir.join("user-words.json");
+    let uw_path = temp_dir.path().join("user-words.json");
     let mut clean_lex = UserLexicon::new(true);
     clean_lex.counts_mut().insert("端侧推理".into(), 5);
     clean_lex.counts_mut().insert("甲乙丙".into(), 4);
@@ -820,8 +834,7 @@ fn prompt_p2_p3_clean_user_words_and_think_leak_guard() {
     assert!(out.committed_text.is_some());
     let snap = core.context_snapshot();
     assert!(snap.context.len() < 1024 && snap.context.len() > core.prompt_token_count());
-
-    let _ = fs::remove_dir_all(temp_dir);
+    drop(temp_dir);
 }
 
 #[test]
@@ -933,8 +946,7 @@ fn multislot_lru_zero_copy_resident_switch_donor_cp_and_eviction() {
         cands_b_restored[0].word, "共识",
         "restored session must preserve '谈判' KV state"
     );
-
-    let _ = fs::remove_dir_all(temp_dir);
+    drop(temp_dir);
 }
 
 #[test]
@@ -1151,8 +1163,7 @@ fn mode_d_speculative_trie_cache_multiseg_trailing_en_bpe_invariance_and_fast_ca
         "CPU fine-grained BPE subwords with competing `涉及`/`社稷` runs must promote `设计...不在nvidia` #1 (beating both `不再` and `涉及...不在`), got: {:?}",
         cpu_flagship.iter().take(4).map(|c| (&c.word, c.score, c.model_prob)).collect::<Vec<_>>()
     );
-
-    let _ = fs::remove_dir_all(temp_dir);
+    drop(temp_dir);
 }
 
 #[test]
@@ -1345,8 +1356,72 @@ fn mode_d_branch_and_bound_prunes_low_p_t0_rivals_and_stays_lossless() {
     assert_eq!(cands_c[0].word, "工时");
     assert_eq!(out_c.tier1_batches, 1);
     assert_eq!(out_c.evaluated_nodes, 1);
+    drop(temp_dir);
+}
 
-    let _ = fs::remove_dir_all(temp_dir);
+#[test]
+fn mixed_seg_index_gt0_no_stale_commit_offset_promote_and_oov_redline_guard() {
+    let (assets, temp_dir) = build_test_assets();
+    let mut engine = MultiSlotTrieTestEngine::new(2048, 4, 32, DeviceBackend::Cpu);
+    register_vocabulary(&mut engine);
+
+    let tok_tanpan = engine.register_token_str("谈判");
+    let tok_powershell = engine.register_token_str("powershell");
+    let tok_gongshi = engine.register_token_str("公式");
+    let tok_gongshi_alt = engine.register_token_str("共识");
+    let tok_yinggai_typo = engine.register_token_str("因该");
+
+    // 1. At `commit_offset` (right after committed `"谈判"`), `"共识"` has a huge +6.0 boost!
+    //    HOWEVER, once `"powershell"` is typed (`seg_index = 1 > 0`), after `"powershell"` the LLM
+    //    gives neutral logits (0.0) to both `"公式"` and `"共识"`.
+    //    Regression for P0-1: pre-Mode-D `plan_run` must NOT evaluate `"gongshi"` at `commit_offset`
+    //    or stamp `score = 1.05` onto `"powershell共识"`! Mode D whole-string rescoring (`winner == 0`)
+    //    must keep static top-1 `"powershell公式"` at Rank #1!
+    engine
+        .bigram_boosts
+        .insert((Some(tok_tanpan), tok_gongshi_alt), 6.0);
+    let _ = tok_gongshi;
+
+    // 2. Poison `user-words.json` with OOV typo `"因该"` (`count = 25`, not in static `dict`),
+    //    and even give `"因该"` a massive +8.0 LLM boost right after `"powershell"`:
+    //    Regression for P1-BE1: `gather_mixed_proposals` must mark `"powershell因该"` as
+    //    `from_static_dict = false`, so Redline Rule 1 blocks it from overriding `"powershell应该"`!
+    engine.add_suffix_boost(&[tok_powershell], tok_yinggai_typo, 8.0);
+    let uw_path = temp_dir.path().join("user-words.json");
+    let mut poisoned_lex = UserLexicon::new(true);
+    poisoned_lex.counts_mut().insert("因该".into(), 25);
+    poisoned_lex.persist(&uw_path, Some(&assets.dict)).unwrap();
+
+    let core = BackendCore::new(
+        engine,
+        Arc::clone(&assets),
+        &BackendSettings::default(),
+        Some(uw_path),
+    )
+    .unwrap();
+
+    core.commit(CommitReq {
+        session_id: "p0-mixed".into(),
+        text: "谈判".into(),
+        is_new: true,
+        update: false,
+        learn: false,
+    });
+
+    let cands_ps_gs = core.candidates_full("p0-mixed", "powershellgongshi");
+    assert_eq!(
+        cands_ps_gs[0].word, "powershell公式",
+        "stale commit_offset `谈判 -> 共识` must NOT leak past leading literal `powershell` (`seg_index = 1`): got {:?}",
+        cands_ps_gs.iter().take(4).map(|c| (&c.word, c.score, c.model_prob)).collect::<Vec<_>>()
+    );
+
+    let cands_ps_yg = core.candidates_full("p0-mixed", "powershellyinggai");
+    assert_eq!(
+        cands_ps_yg[0].word, "powershell应该",
+        "poisoned OOV user word `因该` must NOT override static `powershell应该` in single-run mixed input: got {:?}",
+        cands_ps_yg.iter().take(4).map(|c| (&c.word, c.score, c.model_prob)).collect::<Vec<_>>()
+    );
+    drop(temp_dir);
 }
 
 #[test]

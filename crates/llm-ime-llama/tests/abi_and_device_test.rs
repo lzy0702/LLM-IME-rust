@@ -385,6 +385,44 @@ fn eval_next_chunked_cancel_rolls_back_kv_atomically() {
     let sum: f32 = probs.iter().sum();
     assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
     assert!(probs[2] > probs[1] && probs[1] > probs[0]);
+
+    // 4. Non-finite (NaN / +-Inf) and cold-tail logits produce safe, NaN-free probability vectors.
+    for bad_logits in [
+        vec![0.0_f32, f32::NAN, 1.0],
+        vec![f32::NEG_INFINITY, f32::NEG_INFINITY],
+        vec![1.0_f32, f32::INFINITY],
+    ] {
+        let mut np = 0;
+        let p = eval_next_chunked(
+            &[1],
+            &mut np,
+            64,
+            2,
+            None,
+            |_, _, _| Ok(()),
+            |_| {},
+            || Some(bad_logits.clone()),
+        )
+        .expect("expected zeroed fallback vector");
+        assert_eq!(p.len(), bad_logits.len());
+        assert!(p.iter().all(|&x| x == 0.0 && !x.is_nan()));
+    }
+
+    let mut np = 0;
+    let tail_probs = eval_next_chunked(
+        &[1],
+        &mut np,
+        64,
+        2,
+        None,
+        |_, _, _| Ok(()),
+        |_| {},
+        || Some(vec![20.0_f32, -5.0, -60.0]),
+    )
+    .expect("expected tail-pruned softmax");
+    assert!((tail_probs[0] - 1.0).abs() < 1e-6);
+    assert!(tail_probs[1] > 0.0, "d=-25 (> -70) must remain non-zero above 1e-30 floor");
+    assert_eq!(tail_probs[2], 0.0, "d=-80 (<= -70) must be pruned to 0.0");
 }
 
 #[test]
@@ -396,17 +434,29 @@ fn unified_kv_pool_sizing_and_trie_batch_spec_validation() {
     assert_eq!(per_slot, 4096);
     assert_eq!(slots, 4);
     assert_eq!(unified, 16_640);
+    assert!(per_slot * slots + 256 <= unified);
 
-    // Clamps out-of-range context_slots into 1..=8 and caps total unified cells at MAX_UNIFIED_KV_CELLS.
+    // Clamps out-of-range context_slots into 1..=8 and caps total unified cells at MAX_UNIFIED_KV_CELLS,
+    // clamping effective per_slot_ctx so `per_slot_ctx * slots + 256 <= unified` always holds.
     let (per_slot_min, slots_min, unified_min) = compute_unified_kv_cells(4096, 0);
     assert_eq!(per_slot_min, 4096);
     assert_eq!(slots_min, 1);
     assert_eq!(unified_min, 4_352);
+    assert!(per_slot_min * slots_min + 256 <= unified_min);
 
     let (per_slot_max, slots_max, unified_max) = compute_unified_kv_cells(8192, 99);
-    assert_eq!(per_slot_max, 8192);
+    assert_eq!(per_slot_max, 4064);
     assert_eq!(slots_max, 8);
     assert_eq!(unified_max, MAX_UNIFIED_KV_CELLS as u32);
+    assert_eq!(per_slot_max * slots_max + 256, unified_max);
+
+    for (req_ctx, req_slots) in [(256_u32, 4_u8), (6144, 6), (8192, 4), (8192, 8)] {
+        let (eff_slot, eff_s, eff_unified) = compute_unified_kv_cells(req_ctx, req_slots);
+        assert!(
+            eff_slot * eff_s + 256 <= eff_unified,
+            "overcommit for ({req_ctx}, {req_slots}) -> ({eff_slot}, {eff_s}, {eff_unified})"
+        );
+    }
 
     // Valid transient tree batch (resident slots 0..4 untouched; transient seqs 4..32 used).
     let valid = TrieBatchSpec {

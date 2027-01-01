@@ -824,3 +824,84 @@ async fn startup_and_admin_routes_switch_across_user_and_bundled_models_and_scru
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn post_backend_restart_clears_stale_llm_ime_model_when_model_empty() {
+    let root = unique_temp_dir("restart_env_clean");
+    let data_dir = root.join("data");
+    let runtime_dir = data_dir.join("runtime");
+    let web_dist = root.join("web");
+    fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+    fs::create_dir_all(&web_dist).expect("create web dir");
+
+    let script_path = root.join("start-backend.vbs");
+    fs::write(&script_path, "' stub vbs\n").expect("write stub script");
+    fs::write(
+        runtime_dir.join("backend-launch.txt"),
+        format!("{}\n{}\n", script_path.display(), root.display()),
+    )
+    .expect("write backend-launch.txt");
+
+    // Pre-populate a stale LLM_IME_MODEL entry while settings.model is empty ("").
+    let env_path = data_dir.join("backend-launch.env");
+    fs::write(&env_path, "LLM_IME_MODEL=/stale/old.gguf\n").expect("seed stale env");
+
+    let assets_dir = ensure_linux_test_assets();
+    let assets = Arc::new(LinguisticAssets::load(&assets_dir).expect("load assets"));
+    let settings = BackendSettings::default(); // model == ""
+    let backend = Arc::new(
+        BackendCore::new(build_mock_engine(), assets, &settings, None).expect("create core"),
+    );
+    let (tokio_listener, _host, port) =
+        bind_exclusive_loopback_range("127.0.0.1", 0).expect("bind port");
+    let settings_hub = Arc::new(SettingsHub::new(data_dir.join("settings.json"), settings));
+
+    let mut state = AppState::new(
+        backend,
+        settings_hub,
+        HttpOptions {
+            data_dir: data_dir.clone(),
+            web_dist,
+            discovery_path: None,
+            model_dir: None,
+            extra_model_dirs: Vec::new(),
+            package_env_path: None,
+            loaded_model_path: String::new(),
+            instance_id: "inst-restart-test".to_owned(),
+            port,
+            url: format!("http://127.0.0.1:{port}"),
+            shared_secret: None,
+            session_ttl_ms: None,
+            pipe_name: Some(r"\\.\pipe\llm_ime_restart_test".to_owned()),
+        },
+    );
+    let spawned_flag = Arc::new(AtomicBool::new(false));
+    let spawned_cb = Arc::clone(&spawned_flag);
+    state.restart_spawner = Some(Arc::new(move |_cfg, _dir, _pipe| {
+        spawned_cb.store(true, Ordering::Release);
+        true
+    }));
+    state.exit_callback = Arc::new(|| {});
+    let router = build_http_router(Arc::new(state));
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tokio_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let resp = send_raw_request(port, "POST", "/api/backend/restart", &[], "{}").await;
+    assert_eq!(resp.status, 200);
+    assert!(spawned_flag.load(Ordering::Acquire));
+
+    let synced_env = fs::read_to_string(&env_path).expect("read synced env");
+    assert!(
+        !synced_env.contains("LLM_IME_MODEL="),
+        "post_backend_restart must remove stale LLM_IME_MODEL when settings.model is empty: {synced_env}"
+    );
+    assert!(synced_env.contains("LLM_IME_CTX="));
+    assert!(synced_env.contains("LLM_IME_SLOTS="));
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}

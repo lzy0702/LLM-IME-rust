@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "common/mock_tsf.rs"]
+mod mock_tsf;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -7,13 +10,19 @@ use llm_ime_fe_core::{
     limit_work_area_for_input_pane, CandidateLayoutMode, CandidateWindowContent,
     CandidateWindowItem, CandidateWindowStatus, RectI,
 };
+use llm_ime_win::tsf::composition::CompositionController;
 use llm_ime_win::ui::candidate_window::{
     colors_for_theme, is_dark_color, CandidateWindow, CANDIDATE_WINDOW_CLASS,
 };
-use llm_ime_win::ui::caret_position::{resolve_caret_rect, select_caret_tier};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, RECT, WPARAM};
+use llm_ime_win::ui::caret_position::{
+    is_same_process_window, normalize_caret_rect, resolve_caret_rect,
+    resolve_caret_rect_with_composition, select_caret_tier,
+};
+use mock_tsf::MockTsfHost;
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, RECT, S_OK, WPARAM};
+use windows::Win32::UI::TextServices::TF_E_NOLAYOUT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowLongPtrW, SendMessageW, EVENT_OBJECT_IME_CHANGE,
+    GetClassNameW, GetDesktopWindow, GetWindowLongPtrW, SendMessageW, EVENT_OBJECT_IME_CHANGE,
     EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GWL_EXSTYLE, MA_NOACTIVATE, WM_DPICHANGED,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
@@ -304,4 +313,186 @@ fn four_tier_caret_fallback_and_input_pane_avoidance() {
     type ResolveCaretFn =
         fn(&windows::Win32::UI::TextServices::ITfContext, u32, Option<RectI>, HWND) -> (RectI, Option<HWND>);
     let _fn_ptr: ResolveCaretFn = resolve_caret_rect;
+}
+
+#[test]
+fn composition_range_preferred_over_collapsed_selection_and_zero_width_caret_normalized() {
+    // 1. Direct unit check on `normalize_caret_rect`:
+    // Degenerate `{0, 0, 0, 0}` and 0-height rects are rejected, while 0-width vertical carets
+    // (`bottom > top && right == left`, as returned by Chromium/Electron `TSFTextStore`) expand to 1px.
+    assert_eq!(
+        normalize_caret_rect(RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }),
+        None
+    );
+    assert_eq!(
+        normalize_caret_rect(RECT {
+            left: 480,
+            top: 920,
+            right: 480,
+            bottom: 920,
+        }),
+        None
+    );
+    assert_eq!(
+        normalize_caret_rect(RECT {
+            left: 480,
+            top: 920,
+            right: 480,
+            bottom: 944,
+        }),
+        Some(RectI {
+            left: 480,
+            top: 920,
+            right: 481,
+            bottom: 944,
+        })
+    );
+
+    // 2. Active `ITfComposition` range is queried FIRST before collapsed/empty `GetSelection`.
+    let host = MockTsfHost::new();
+    let controller = CompositionController::new(None);
+    assert_eq!(controller.start_or_update(&host.context, 1, "ce", 77), S_OK);
+    let active_comp = controller
+        .composition_for_context(&host.context)
+        .expect("active composition for host.context");
+
+    {
+        let mut doc = host.doc().borrow_mut();
+        // Composition preedit `"ce"` sits at the bottom of the Electron window, while
+        // `GetSelection` is collapsed/uninitialized `{0, 0, 0, 0}`.
+        doc.caret = RECT {
+            left: 420,
+            top: 920,
+            right: 452,
+            bottom: 944,
+        };
+        doc.selection_caret = Some(RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        });
+    }
+
+    let with_comp = resolve_caret_rect_with_composition(
+        &host.context,
+        Some(&active_comp),
+        1,
+        None,
+        HWND::default(),
+    );
+    assert!(with_comp.from_live_caret);
+    assert_eq!(
+        with_comp.rect,
+        RectI {
+            left: 420,
+            top: 920,
+            right: 452,
+            bottom: 944,
+        }
+    );
+
+    // 3. Even when `GetSelection` itself returns a 0-width vertical caret `{510, 920, 510, 944}`
+    // (and no composition is passed), Tier 1 normalizes and accepts it as a live caret.
+    {
+        let mut doc = host.doc().borrow_mut();
+        doc.selection_caret = Some(RECT {
+            left: 510,
+            top: 920,
+            right: 510,
+            bottom: 944,
+        });
+    }
+    let zero_width_sel =
+        resolve_caret_rect_with_composition(&host.context, None, 1, None, HWND::default());
+    assert!(zero_width_sel.from_live_caret);
+    assert_eq!(
+        zero_width_sel.rect,
+        RectI {
+            left: 510,
+            top: 920,
+            right: 511,
+            bottom: 944,
+        }
+    );
+
+    // 4. Tier-4 center fallback (`TF_E_NOLAYOUT` and no `last_caret`) sets `from_live_caret = false`,
+    // and Tier-2 (`last_caret`) also sets `from_live_caret = false`.
+    host.doc().borrow_mut().caret_hr = TF_E_NOLAYOUT;
+    let tier4 = resolve_caret_rect_with_composition(
+        &host.context,
+        Some(&active_comp),
+        1,
+        None,
+        HWND::default(),
+    );
+    assert!(
+        !tier4.from_live_caret,
+        "Tier-4 center fallback must never mark from_live_caret = true"
+    );
+
+    let saved = RectI {
+        left: 420,
+        top: 920,
+        right: 452,
+        bottom: 944,
+    };
+    let tier2 = resolve_caret_rect_with_composition(
+        &host.context,
+        Some(&active_comp),
+        1,
+        Some(saved),
+        HWND::default(),
+    );
+    assert!(!tier2.from_live_caret);
+    assert_eq!(tier2.rect, saved);
+}
+
+#[test]
+fn candidate_window_hide_clears_cached_caret_and_placement() {
+    let win = CandidateWindow::new();
+    win.create(None).expect("create failed");
+    win.set_content(sample_content(CandidateLayoutMode::Horizontal, 4));
+
+    let caret_bottom = RectI {
+        left: 360,
+        top: 860,
+        right: 362,
+        bottom: 884,
+    };
+    win.show_at(caret_bottom, true).expect("show_at 1");
+    assert_eq!(win.last_valid_caret(), Some(caret_bottom));
+    assert!(win.placement_point().is_some());
+    let pos_count_before_hide = win.set_window_pos_count();
+
+    // `hide()` must clear both `last_valid_caret` and `placement_valid` so showing again
+    // never reuses stale placement from an earlier focus location.
+    win.hide();
+    assert_eq!(win.last_valid_caret(), None);
+    assert_eq!(win.placement_point(), None);
+
+    win.show_at(caret_bottom, true).expect("show_at after hide");
+    assert!(
+        win.set_window_pos_count() > pos_count_before_hide,
+        "show_at after hide() must recompute and apply SetWindowPos"
+    );
+
+    // P1-FE1: Same-process HWND check accepts in-process HWNDs and rejects null / foreign-process HWNDs.
+    let own_hwnd = win.hwnd().expect("in-process candidate window hwnd");
+    assert!(is_same_process_window(own_hwnd));
+    assert!(!is_same_process_window(HWND::default()));
+    let desktop_hwnd = unsafe { GetDesktopWindow() };
+    if !desktop_hwnd.is_invalid() {
+        assert!(
+            !is_same_process_window(desktop_hwnd),
+            "foreign-process desktop HWND must be rejected by is_same_process_window"
+        );
+    }
+
+    win.destroy();
 }

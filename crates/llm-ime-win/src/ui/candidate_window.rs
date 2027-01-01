@@ -1380,6 +1380,8 @@ impl CandidateWindow {
     }
 
     pub fn hide(&self) {
+        self.inner.last_valid_caret.set(None);
+        self.inner.placement_valid.set(false);
         let Some(hwnd) = self.inner.hwnd() else {
             return;
         };
@@ -1443,6 +1445,18 @@ impl CandidateWindow {
 
     pub fn set_window_pos_count(&self) -> usize {
         self.inner.set_window_pos_count.get()
+    }
+
+    pub fn placement_point(&self) -> Option<PointI> {
+        if self.inner.placement_valid.get() {
+            Some(self.inner.placement_point.get())
+        } else {
+            None
+        }
+    }
+
+    pub fn last_valid_caret(&self) -> Option<RectI> {
+        self.inner.last_valid_caret.get()
     }
 
     pub fn layout_rebuild_count(&self) -> usize {

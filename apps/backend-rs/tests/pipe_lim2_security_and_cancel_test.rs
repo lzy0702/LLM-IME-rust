@@ -60,7 +60,7 @@ fn build_test_core(
     let assets = Arc::new(LinguisticAssets::load(&assets_dir).expect("load test assets"));
     let settings = BackendSettings::default();
     let settings_path = dir.join("settings.json");
-    let user_words_path = dir.join("user_words.json");
+    let user_words_path = dir.join("user-words.json");
     let core = Arc::new(
         BackendCore::new(engine, assets, &settings, Some(user_words_path))
             .expect("create BackendCore"),
@@ -897,6 +897,95 @@ async fn empty_session_id_normalizes_to_default_in_welcome_and_cancel_map() {
         read_response_for(&mut cr, 2).await,
         ServerFrame::Response {
             result: Ok(ServerResp::Cancelled { generation: 9 }),
+            ..
+        }
+    ));
+
+    drop(cw);
+    drop(cr);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn pipelined_commit_precedes_query_and_cancel_map_caps_at_256_preserving_inflight() {
+    let dir = temp_test_dir("commit_order_and_cap");
+    let _cleanup = DirCleanup(dir.clone());
+    let (core, hub) = build_test_core(&dir, build_test_engine());
+    let cancel_map = Arc::new(SessionCancelMap::new());
+
+    // 1. Hold an active `Arc<AtomicU64>` (simulating an in-flight `CancelToken`) on `tsf-inflight`,
+    // then touch 300 distinct ephemeral `tsf-1000-{i:x}` sessions: map size must cap at 256 while
+    // `tsf-inflight` (strong_count == 2) is NEVER evicted!
+    let pinned_wm = cancel_map.watermark_for("tsf-inflight");
+    assert_eq!(cancel_map.len(), 1);
+    for i in 0..300_u32 {
+        cancel_map.advance_watermark(&format!("tsf-1000-{i:04x}"), 1);
+    }
+    assert_eq!(cancel_map.len(), 256, "SessionCancelMap must cap at 256 entries");
+    cancel_map.advance_watermark("tsf-inflight", 42);
+    assert_eq!(
+        pinned_wm.load(Ordering::Acquire),
+        42,
+        "in-flight session watermark (strong_count > 1) must not be evicted under churn"
+    );
+    drop(pinned_wm);
+
+    // 2. Write pipelined `Commit("测试新词", learn=true)` + `QueryCandidates("ceshixinci")` back-to-back
+    // into a single buffer flush before reading any responses: inline `Commit` must execute first
+    // so `QueryCandidates` observes the newly committed word and responses arrive in req_id order!
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server);
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_lim2_connection(
+        sr,
+        sw,
+        ClientTrust::MediumOrHigher,
+        Arc::clone(&core),
+        Arc::clone(&hub),
+        Arc::clone(&cancel_map),
+    ));
+
+    let mut pipelined = encode_lim2_frame(&ClientFrame {
+        req_id: 10,
+        msg: ClientMsg::Commit {
+            session_id: "s-pipe".to_owned(),
+            text: "测试新词".to_owned(),
+            is_new: true,
+            update: false,
+            learn: true,
+        },
+    })
+    .unwrap();
+    pipelined.extend_from_slice(
+        &encode_lim2_frame(&ClientFrame {
+            req_id: 11,
+            msg: ClientMsg::QueryCandidates {
+                session_id: "s-pipe".to_owned(),
+                generation: 1,
+                raw_keys: "nihao".to_owned(),
+                limit: 5,
+            },
+        })
+        .unwrap(),
+    );
+    cw.write_all(&pipelined).await.expect("write pipelined frames");
+    cw.flush().await.expect("flush pipelined frames");
+
+    let first = read_response_for(&mut cr, 10).await;
+    assert!(matches!(
+        first,
+        ServerFrame::Response {
+            req_id: 10,
+            result: Ok(ServerResp::Committed { .. }),
+            ..
+        }
+    ));
+    let second = read_response_for(&mut cr, 11).await;
+    assert!(matches!(
+        second,
+        ServerFrame::Response {
+            req_id: 11,
+            result: Ok(ServerResp::Candidates { generation: 1, .. }),
             ..
         }
     ));

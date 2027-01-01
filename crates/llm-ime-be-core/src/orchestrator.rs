@@ -8,13 +8,13 @@ use llm_ime_proto::{BackendSettings, CharsetMode, PunctStyle, WireCandidate};
 use serde::{Deserialize, Serialize};
 
 use crate::BeError;
-use crate::candidates::{CandidateEngine, RankedCandidate, SentenceCompletion};
+use crate::candidates::{CandidateEngine, RankedCandidate, SentenceCompletion, sort_tiered};
 use crate::char_index::CharIndex;
 use crate::charset::CharsetConverter;
 use crate::dict::{Dict, SyllableLattice};
 use crate::engine::{CancelToken, DeviceInfo, InferenceEngine, KvPos, TokenId};
 use crate::english::EnglishLexicon;
-use crate::mixed_candidates::{MixedEnv, build_mixed_candidates};
+use crate::mixed_candidates::{MixedEnv, build_mixed_candidates_with_options};
 use crate::mixed_input::{
     MixedSplit, MixedSplitKind, STRONG_CN_JIANPIN_FREQ, ends_with_english_text,
     is_short_english_word, split_mixed_input,
@@ -1064,14 +1064,27 @@ impl<E: InferenceEngine> CoreState<E> {
                 &self.assets.char_index,
                 Some(&self.model_index),
             );
+            // Pass `tail = None` into `ce.generate` so legacy pre-Mode-D `promote_homophone`
+            // never stamps `1.05`/`1.0` before `rescore_and_fuse`; clamp full-coverage base
+            // scores to `<= 0.99`, then apply single-exit V2 `apply_ngram_boost` directly.
             let mut base_cands = ce.generate(
                 keys,
                 &self.op,
                 last_slice,
                 None,
                 Some(&self.user_lexicon),
-                Some(&tail),
+                None,
             );
+            for cand in &mut base_cands {
+                if cand.remain_keys.is_empty() {
+                    cand.score = cand.score.min(0.99);
+                }
+            }
+            if !tail.is_empty() {
+                self.user_lexicon.apply_ngram_boost(&mut base_cands, &tail);
+                let input_sylls = segs.first().map_or(1, |s| s.groups.len().max(1));
+                sort_tiered(&mut base_cands, input_sylls, self.user_lexicon.v2_enabled());
+            }
             let max_cands = max_candidates_for_backend(self.engine.device_info().backend);
             let (proposals, ref_syllables) = gather_pure_proposals(
                 keys,
@@ -1189,7 +1202,7 @@ impl<E: InferenceEngine> CoreState<E> {
                     lexicon: Some(user_lexicon),
                     tail: Some(&tail),
                 };
-                build_mixed_candidates(&split.keys, split, &env)
+                build_mixed_candidates_with_options(&split.keys, split, &env, true, false)
             };
 
             let max_cands = max_candidates_for_backend(self.engine.device_info().backend);
@@ -1297,7 +1310,7 @@ impl<E: InferenceEngine> CoreState<E> {
             lexicon: Some(user_lexicon),
             tail: Some(&tail),
         };
-        let cands = build_mixed_candidates(&split.keys, split, &env);
+        let cands = build_mixed_candidates_with_options(&split.keys, split, &env, true, true);
         if cancelled.get() {
             return Err(CancelledError);
         }

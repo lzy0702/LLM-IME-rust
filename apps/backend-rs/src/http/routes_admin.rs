@@ -498,6 +498,8 @@ pub async fn post_backend_restart<E: InferenceEngine + 'static>(
                 let full_path = resolved.to_string_lossy().into_owned();
                 let _ = sync_env_entries(&st.options.data_dir, &[("LLM_IME_MODEL", &full_path)]);
             }
+        } else {
+            let _ = sync_env_removal(&st.options.data_dir, "LLM_IME_MODEL");
         }
         let pipe = st
             .options

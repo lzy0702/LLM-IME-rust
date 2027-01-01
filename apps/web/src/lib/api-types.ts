@@ -42,7 +42,7 @@ export type ImeSettings = {
   // 重启后端后生效。旧版后端可能缺省该字段（按 "" 处理）。
   model?: string
   contextSize: number // LLM 上下文长度（引擎 n_ctx，token；重启后端后生效）
-  // 引擎上下文槽数。当前引擎为单序列实现，实际固定为 1，该字段仅为兼容保留。
+  // 引擎常驻上下文槽数（1–8，默认 4；多窗口独立上下文，重启后端后生效）。
   contextSlots: number
 }
 

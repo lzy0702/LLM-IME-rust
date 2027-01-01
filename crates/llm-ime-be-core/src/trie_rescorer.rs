@@ -138,22 +138,36 @@ impl SpeculativeTrieCache {
 
     /// Frees oldest anchor seqs (retaining their `logits_f16` in RAM!) until `needed` branch
     /// sequence IDs in `seq_start..seq_end` are available for a fresh batch.
-    fn allocate_batch_seqs(&mut self, seq_start: i32, seq_end: i32, needed: usize) -> Vec<i32> {
+    /// Never wipes anchors when `needed > capacity`, and evicts non-`protected_anchors` first.
+    fn allocate_batch_seqs(
+        &mut self,
+        seq_start: i32,
+        seq_end: i32,
+        needed: usize,
+        protected_anchors: &HashSet<i32>,
+    ) -> Vec<i32> {
         if needed == 0 || seq_start >= seq_end {
             return Vec::new();
         }
         let capacity = (seq_end - seq_start) as usize;
-        let target = needed.min(capacity);
+        if needed > capacity {
+            return Vec::new();
+        }
         let mut live_anchors = self.live_anchor_seqs();
 
-        while (capacity.saturating_sub(live_anchors.len())) < target && !live_anchors.is_empty() {
-            // Detach the oldest-touched anchor sequence while keeping its cached f16 logits.
+        while (capacity.saturating_sub(live_anchors.len())) < needed && !live_anchors.is_empty() {
+            // Detach the oldest-touched non-protected anchor sequence first while keeping its
+            // cached f16 logits; only touch a protected parent anchor if non-protected slots
+            // are exhausted.
             let victim_seq = self
                 .nodes
                 .values()
-                .filter_map(|n| n.anchor_seq.map(|s| (n.last_touch, s)))
-                .min_by_key(|&(touch, seq)| (touch, seq))
-                .map(|(_, s)| s);
+                .filter_map(|n| {
+                    n.anchor_seq
+                        .map(|s| (protected_anchors.contains(&s), n.last_touch, s))
+                })
+                .min_by_key(|&(is_protected, touch, seq)| (is_protected, touch, seq))
+                .map(|(_, _, s)| s);
             let Some(v_seq) = victim_seq else {
                 break;
             };
@@ -161,11 +175,11 @@ impl SpeculativeTrieCache {
             self.invalidate_anchors(&[v_seq]);
         }
 
-        let mut out = Vec::with_capacity(target);
+        let mut out = Vec::with_capacity(needed);
         for seq in seq_start..seq_end {
             if !live_anchors.contains(&seq) {
                 out.push(seq);
-                if out.len() >= target {
+                if out.len() >= needed {
                     break;
                 }
             }
@@ -184,7 +198,7 @@ impl SpeculativeTrieCache {
         self.touch_clock = self.touch_clock.saturating_add(1);
         let touch = self.touch_clock;
         let logits_f16: Vec<u16> = logits.iter().copied().map(f32_to_f16).collect();
-        self.nodes.insert(
+        let replaced = self.nodes.insert(
             prefix,
             CachedInternalNode {
                 log_z,
@@ -193,6 +207,14 @@ impl SpeculativeTrieCache {
                 last_touch: touch,
             },
         );
+        if let Some(old) = replaced
+            && let Some(old_seq) = old.anchor_seq
+            && Some(old_seq) != anchor_seq
+            && !self.nodes.values().any(|n| n.anchor_seq == Some(old_seq))
+        {
+            engine.clear_branch_seqs(&[old_seq]);
+            self.dirty_branch_seqs.remove(&old_seq);
+        }
 
         while self.nodes.len() > MAX_CACHED_INTERNAL_NODES {
             let victim_key = self
@@ -224,7 +246,11 @@ impl SpeculativeTrieCache {
         }
         let &bits = node.logits_f16.get(child_tok as usize)?;
         let logit = f16_to_f32(bits) as f64;
-        Some(logit - node.log_z as f64)
+        let step_lp = logit - node.log_z as f64;
+        if !step_lp.is_finite() {
+            return None;
+        }
+        Some(step_lp.min(0.0))
     }
 
     fn touch_and_score_child(&mut self, prefix: &[TokenId], child_tok: TokenId) -> Option<f64> {
@@ -234,10 +260,14 @@ impl SpeculativeTrieCache {
         }
         let idx = child_tok as usize;
         let &bits = node.logits_f16.get(idx)?;
+        let logit = f16_to_f32(bits) as f64;
+        let step_lp = logit - node.log_z as f64;
+        if !step_lp.is_finite() {
+            return None;
+        }
         self.touch_clock = self.touch_clock.saturating_add(1);
         node.last_touch = self.touch_clock;
-        let logit = f16_to_f32(bits) as f64;
-        Some(logit - node.log_z as f64)
+        Some(step_lp.min(0.0))
     }
 }
 
@@ -703,26 +733,34 @@ pub fn gather_mixed_proposals(
             continue;
         }
         if !by_word.contains_key(&cand.word) {
-            record_proposal(
-                &mut by_word,
-                RescoreProposal {
-                    word: cand.word.clone(),
-                    syllables: cand.pinyin.clone(),
-                    preedit: cand.preedit.clone(),
-                    consumed_keys: cand.consumed_keys,
-                    dict_cost: fallback_cost + 0.5,
-                    from_static_dict: true,
-                },
-            );
+            let in_static = mixed_candidate_is_static(&cand.word, split, dict);
+            if in_static || cand.score >= 0.60 {
+                record_proposal(
+                    &mut by_word,
+                    RescoreProposal {
+                        word: cand.word.clone(),
+                        syllables: cand.pinyin.clone(),
+                        preedit: cand.preedit.clone(),
+                        consumed_keys: cand.consumed_keys,
+                        dict_cost: if in_static {
+                            fallback_cost + 0.5
+                        } else {
+                            fallback_cost + 2.0
+                        },
+                        from_static_dict: in_static,
+                    },
+                );
+            }
         }
     }
 
     let mut proposals: Vec<RescoreProposal> = by_word.into_values().collect();
     proposals.sort_by(|a, b| {
-        let a_anchor = anchor_word.as_deref() == Some(a.word.as_str());
-        let b_anchor = anchor_word.as_deref() == Some(b.word.as_str());
+        let a_anchor = a.from_static_dict && anchor_word.as_deref() == Some(a.word.as_str());
+        let b_anchor = b.from_static_dict && anchor_word.as_deref() == Some(b.word.as_str());
         b_anchor
             .cmp(&a_anchor)
+            .then_with(|| b.from_static_dict.cmp(&a.from_static_dict))
             .then_with(|| a.dict_cost.total_cmp(&b.dict_cost))
             .then_with(|| a.word.as_bytes().cmp(b.word.as_bytes()))
     });
@@ -912,6 +950,9 @@ pub fn rescore_and_fuse<E: InferenceEngine>(
         if toks.len() <= 1 {
             return toks;
         }
+        if (commit_offset.max(0) as usize).saturating_add(toks.len()) > engine.n_ctx() as usize {
+            return Vec::new();
+        }
         let mut new_uncached_for_prop = 0usize;
         for d in 1..toks.len() {
             let p = &toks[..d];
@@ -1033,12 +1074,29 @@ pub fn rescore_and_fuse<E: InferenceEngine>(
             .copied()
             .map(|r| count_subtree_leaves(r, &arena, &in_batch))
             .sum();
+        let protected_parent_anchors: HashSet<i32> = batch_roots
+            .iter()
+            .filter_map(|&r| {
+                arena[r].parent.and_then(|p| {
+                    cache
+                        .nodes
+                        .get(&arena[p].prefix)
+                        .and_then(|cn| cn.anchor_seq)
+                })
+            })
+            .collect();
         let seq_start = engine.context_slots().clamp(1, 8) as i32;
         let seq_end = engine.total_seq_slots() as i32;
-        let mut free_seqs = cache.allocate_batch_seqs(seq_start, seq_end, total_leaves);
+        let mut free_seqs = cache.allocate_batch_seqs(
+            seq_start,
+            seq_end,
+            total_leaves,
+            &protected_parent_anchors,
+        );
 
-        // Note: `allocate_batch_seqs` may have detached an older anchor_seq if slots were tight;
-        // re-verify that every batch_root whose parent is outside `in_batch` still has a live anchor!
+        // Note: `allocate_batch_seqs` only touches a protected parent anchor if non-protected
+        // slots were completely exhausted; re-verify that every `batch_root` whose parent is
+        // outside `in_batch` still has a live anchor!
         let mut anchor_detached = false;
         for &r in &batch_roots {
             if let Some(p) = arena[r].parent
@@ -1072,12 +1130,24 @@ pub fn rescore_and_fuse<E: InferenceEngine>(
                     batch_roots.push(i);
                 }
             }
+            let retry_protected: HashSet<i32> = batch_roots
+                .iter()
+                .filter_map(|&r| {
+                    arena[r].parent.and_then(|p| {
+                        cache
+                            .nodes
+                            .get(&arena[p].prefix)
+                            .and_then(|cn| cn.anchor_seq)
+                    })
+                })
+                .collect();
             let leaves_retry: usize = batch_roots
                 .iter()
                 .copied()
                 .map(|r| count_subtree_leaves(r, &arena, &in_batch))
                 .sum();
-            free_seqs = cache.allocate_batch_seqs(seq_start, seq_end, leaves_retry);
+            free_seqs =
+                cache.allocate_batch_seqs(seq_start, seq_end, leaves_retry, &retry_protected);
         }
 
         if free_seqs.len()
@@ -1099,11 +1169,13 @@ pub fn rescore_and_fuse<E: InferenceEngine>(
                 let (src_seq, copy_end_pos) = match arena[root].parent {
                     None => (active_slot, commit_offset),
                     Some(p) => {
-                        let a_seq = cache
+                        let Some(a_seq) = cache
                             .nodes
                             .get(&arena[p].prefix)
                             .and_then(|cn| cn.anchor_seq)
-                            .unwrap_or(active_slot);
+                        else {
+                            return Ok(outcome);
+                        };
                         (a_seq, commit_offset + arena[p].depth as KvPos)
                     }
                 };
@@ -1435,12 +1507,64 @@ fn count_subtree_leaves(idx: usize, arena: &[ArenaNode], in_batch: &[bool]) -> u
     }
 }
 
+fn mixed_candidate_is_static(word: &str, split: &MixedSplit, dict: &Dict) -> bool {
+    let mut rem = word;
+    let mut idx = 0usize;
+    let end = split.segments.len();
+
+    while idx < end && split.segments[idx].kind.is_literal_like() {
+        let Some(rest) = rem.strip_prefix(&split.segments[idx].text) else {
+            return false;
+        };
+        rem = rest;
+        idx += 1;
+    }
+    let mut tail_end = end;
+    while tail_end > idx && split.segments[tail_end - 1].kind.is_literal_like() {
+        let lit = &split.segments[tail_end - 1].text;
+        let Some(rest) = rem.strip_suffix(lit) else {
+            return false;
+        };
+        rem = rest;
+        tail_end -= 1;
+    }
+    if idx == tail_end {
+        return rem.is_empty();
+    }
+
+    let mut seg_i = idx;
+    while seg_i < tail_end {
+        while seg_i < tail_end && !split.segments[seg_i].kind.is_literal_like() {
+            seg_i += 1;
+        }
+        if seg_i == tail_end {
+            return !rem.is_empty() && dict.contains_word(rem);
+        }
+        let mut interior_lit = String::new();
+        while seg_i < tail_end && split.segments[seg_i].kind.is_literal_like() {
+            interior_lit.push_str(&split.segments[seg_i].text);
+            seg_i += 1;
+        }
+        let Some((cn_piece, after_lit)) = rem.split_once(&interior_lit) else {
+            return false;
+        };
+        if cn_piece.is_empty() || !dict.contains_word(cn_piece) {
+            return false;
+        }
+        rem = after_lit;
+    }
+    rem.is_empty()
+}
+
 fn root_log_prob(last_result: &[f32], tok: TokenId) -> Option<f64> {
     if tok < 0 {
         return None;
     }
     let p = *last_result.get(tok as usize)? as f64;
-    Some(p.max(MIN_PROB_FLOOR).ln())
+    if !p.is_finite() {
+        return None;
+    }
+    Some(p.max(MIN_PROB_FLOOR).ln().min(0.0))
 }
 
 fn attach_model_prob(

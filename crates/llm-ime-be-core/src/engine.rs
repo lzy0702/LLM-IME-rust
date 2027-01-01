@@ -147,6 +147,9 @@ pub fn logsumexp_f32(logits: &[f32]) -> f32 {
     }
     let mut max_logit = f32::NEG_INFINITY;
     for &v in logits {
+        if v.is_nan() {
+            return f32::NAN;
+        }
         if v > max_logit {
             max_logit = v;
         }
@@ -1148,6 +1151,9 @@ mod tests {
             logsumexp_f32(&[f32::NEG_INFINITY, f32::NEG_INFINITY]),
             f32::NEG_INFINITY
         );
+        assert!(logsumexp_f32(&[f32::NAN]).is_nan());
+        assert!(logsumexp_f32(&[1.0, f32::NAN, 5.0]).is_nan());
+        assert_eq!(logsumexp_f32(&[1.0, f32::INFINITY]), f32::INFINITY);
 
         // Realistic 130,560-vocab distribution (matching MiniCPM5 post-prompt shape):
         // 1 peak at 22.0, 64 hot candidates in [8.0..18.0], and ~130,495 cold bulk tokens

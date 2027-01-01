@@ -22,6 +22,7 @@ use llm_ime_be_core::{CancelToken, KvPos, TokenId};
 use crate::device::ResolvedDevice;
 
 pub const INTERNAL_TOTAL_SEQ_SLOTS: u32 = 32;
+const _: () = assert!(INTERNAL_TOTAL_SEQ_SLOTS <= 64);
 pub const MAX_UNIFIED_KV_CELLS: u64 = 32_768;
 pub const TRANSIENT_BRANCH_KV_HEADROOM: u64 = 256;
 
@@ -35,17 +36,23 @@ pub struct LlamaEngineOptions {
     pub threads: i32,
 }
 
-/// Computes `(per_slot_ctx, clamped_context_slots, unified_n_ctx)` for the unified KV pool.
+/// Computes `(effective_per_slot_ctx, clamped_context_slots, unified_n_ctx)` for the unified KV pool.
 ///
-/// Sizes `unified_n_ctx = min(32768, per_slot_ctx * s + 256)` while exposing `per_slot_ctx`
-/// from `n_ctx()` and `s` from `context_slots()` / `n_seq_max()`.
+/// Sizes `unified_n_ctx = min(32768, requested_ctx * s + 256)` and clamps `effective_per_slot_ctx`
+/// so `per_slot_ctx * s + 256 <= unified_n_ctx` holds across all `1..=8` resident slots
+/// (e.g. `4096 x 4 -> (4096, 4, 16640)`, `8192 x 8 -> (4064, 8, 32768)`), preventing physical
+/// unified KV cell exhaustion before per-slot 90% trim runs.
 pub fn compute_unified_kv_cells(context_size: u32, context_slots: u8) -> (u32, u32, u32) {
     let s = context_slots.clamp(1, 8) as u32;
-    let per_slot_ctx = context_size.max(256);
-    let unified_n_ctx = ((per_slot_ctx as u64)
+    let requested_ctx = context_size.max(256);
+    let unified_n_ctx = ((requested_ctx as u64)
         .saturating_mul(s as u64)
         .saturating_add(TRANSIENT_BRANCH_KV_HEADROOM))
     .min(MAX_UNIFIED_KV_CELLS) as u32;
+    let max_per_slot = unified_n_ctx.saturating_sub(TRANSIENT_BRANCH_KV_HEADROOM as u32) / s;
+    let per_slot_ctx = requested_ctx
+        .min(max_per_slot)
+        .max(512.min(requested_ctx));
     (per_slot_ctx, s, unified_n_ctx)
 }
 
@@ -96,27 +103,44 @@ pub fn validate_trie_batch_spec(
 }
 
 /// Numerically stable softmax converting raw logits to probabilities.
+///
+/// Returns an all-zero vector if any logit is `NaN` or `max_logit` is non-finite.
+/// Prunes subnormal/underflow tails below `-70.0` (`exp(-70) ≈ 3.98e-31 < MIN_PROB_FLOOR = 1e-30`)
+/// so normal `f32` probabilities down to `1e-30` stay continuous in `root_log_prob` (avoiding a
+/// artificial step cliff at `-20.0` on cross-lingual contexts) while skipping subnormal `expf`
+/// and pruning `< exp(-20)` terms from the `f64` normalization denominator when negligible.
 fn softmax_probs(logits: &[f32]) -> Vec<f32> {
     if logits.is_empty() {
         return Vec::new();
     }
     let mut max_logit = f32::NEG_INFINITY;
     for &v in logits {
+        if v.is_nan() {
+            return vec![0.0_f32; logits.len()];
+        }
         if v > max_logit {
             max_logit = v;
         }
     }
     let mut probs = vec![0.0_f32; logits.len()];
+    if !max_logit.is_finite() {
+        return probs;
+    }
     let mut sum = 0.0_f64;
     for (dst, &v) in probs.iter_mut().zip(logits.iter()) {
-        let e = (v - max_logit).exp();
-        *dst = e;
-        sum += e as f64;
+        let d = v - max_logit;
+        if d > -70.0_f32 {
+            let e = d.exp();
+            *dst = e;
+            sum += e as f64;
+        }
     }
     if sum > 0.0 {
         let inv = (1.0_f64 / sum) as f32;
         for p in &mut probs {
-            *p *= inv;
+            if *p != 0.0 {
+                *p *= inv;
+            }
         }
     }
     probs
@@ -320,14 +344,18 @@ mod linked {
             if tn <= 0 {
                 return None;
             }
-            let mut tmpl = vec![0_u8; (tn as usize) + 1];
-            unsafe {
+            let tmpl_len = usize::try_from(tn).ok()?.checked_add(1)?;
+            let mut tmpl = vec![0_u8; tmpl_len];
+            let tn2 = unsafe {
                 ffi::llama_model_meta_val_str(
                     self.model,
                     key.as_ptr(),
                     tmpl.as_mut_ptr() as *mut c_char,
                     tmpl.len(),
-                );
+                )
+            };
+            if tn2 <= 0 {
+                return None;
             }
 
             let mut c_contents: Vec<CString> = Vec::with_capacity(messages.len());
@@ -346,6 +374,7 @@ mod linked {
                 .collect();
 
             let mut out = vec![0_u8; total_bytes.saturating_mul(2).saturating_add(512)];
+            let out_cap = i32::try_from(out.len()).ok()?;
             let mut n = unsafe {
                 ffi::llama_chat_apply_template(
                     tmpl.as_ptr() as *const c_char,
@@ -353,11 +382,13 @@ mod linked {
                     raw_msgs.len(),
                     true,
                     out.as_mut_ptr() as *mut c_char,
-                    out.len() as i32,
+                    out_cap,
                 )
             };
-            if n >= out.len() as i32 {
-                out.resize((n as usize) + 1, 0);
+            if n >= out_cap {
+                let needed = usize::try_from(n).ok()?.checked_add(1)?;
+                out.resize(needed, 0);
+                let out_cap2 = i32::try_from(out.len()).ok()?;
                 n = unsafe {
                     ffi::llama_chat_apply_template(
                         tmpl.as_ptr() as *const c_char,
@@ -365,7 +396,7 @@ mod linked {
                         raw_msgs.len(),
                         true,
                         out.as_mut_ptr() as *mut c_char,
-                        out.len() as i32,
+                        out_cap2,
                     )
                 };
             }
@@ -455,12 +486,16 @@ mod linked {
             if self.vocab.is_null() {
                 return Vec::new();
             }
-            let mut tokens = vec![0_i32; text.len() + 8];
+            let Ok(text_len) = i32::try_from(text.len()) else {
+                return Vec::new();
+            };
+            let init_cap = text.len().saturating_add(8).min(i32::MAX as usize);
+            let mut tokens = vec![0_i32; init_cap];
             let mut n = unsafe {
                 ffi::llama_tokenize(
                     self.vocab,
                     text.as_ptr() as *const c_char,
-                    text.len() as i32,
+                    text_len,
                     tokens.as_mut_ptr(),
                     tokens.len() as i32,
                     add_special,
@@ -468,15 +503,20 @@ mod linked {
                 )
             };
             if n < 0 {
-                let needed = (-n) as usize;
+                let Some(needed) = n.checked_neg().and_then(|v| usize::try_from(v).ok()) else {
+                    return Vec::new();
+                };
+                let Ok(needed_i32) = i32::try_from(needed) else {
+                    return Vec::new();
+                };
                 tokens.resize(needed, 0);
                 n = unsafe {
                     ffi::llama_tokenize(
                         self.vocab,
                         text.as_ptr() as *const c_char,
-                        text.len() as i32,
+                        text_len,
                         tokens.as_mut_ptr(),
-                        tokens.len() as i32,
+                        needed_i32,
                         add_special,
                         parse_special,
                     )
@@ -490,15 +530,40 @@ mod linked {
         }
 
         fn detokenize(&self, tokens: &[TokenId]) -> String {
-            if self.vocab.is_null() || tokens.is_empty() {
+            if self.vocab.is_null() || tokens.is_empty() || self.n_vocab <= 0 {
                 return String::new();
             }
-            let mut buf = vec![0_u8; tokens.len() * 8 + 16];
+            let n_vocab = self.n_vocab;
+            // Guard every token against `0..self.n_vocab` before crossing `extern "C"`:
+            // `llama_detokenize` calls `id_to_token.at(tok)` without C++ `try/catch`.
+            let filtered_storage: Vec<TokenId>;
+            let valid_tokens: &[TokenId] = if tokens.iter().all(|&t| t >= 0 && t < n_vocab) {
+                tokens
+            } else {
+                filtered_storage = tokens
+                    .iter()
+                    .copied()
+                    .filter(|&t| t >= 0 && t < n_vocab)
+                    .collect();
+                if filtered_storage.is_empty() {
+                    return String::new();
+                }
+                &filtered_storage
+            };
+            let Ok(n_tokens_i32) = i32::try_from(valid_tokens.len()) else {
+                return String::new();
+            };
+            let init_cap = valid_tokens
+                .len()
+                .saturating_mul(8)
+                .saturating_add(16)
+                .min(i32::MAX as usize);
+            let mut buf = vec![0_u8; init_cap];
             let mut n = unsafe {
                 ffi::llama_detokenize(
                     self.vocab,
-                    tokens.as_ptr(),
-                    tokens.len() as i32,
+                    valid_tokens.as_ptr(),
+                    n_tokens_i32,
                     buf.as_mut_ptr() as *mut c_char,
                     buf.len() as i32,
                     false,
@@ -506,15 +571,20 @@ mod linked {
                 )
             };
             if n < 0 {
-                let needed = (-n) as usize;
+                let Some(needed) = n.checked_neg().and_then(|v| usize::try_from(v).ok()) else {
+                    return String::new();
+                };
+                let Ok(needed_i32) = i32::try_from(needed) else {
+                    return String::new();
+                };
                 buf.resize(needed, 0);
                 n = unsafe {
                     ffi::llama_detokenize(
                         self.vocab,
-                        tokens.as_ptr(),
-                        tokens.len() as i32,
+                        valid_tokens.as_ptr(),
+                        n_tokens_i32,
                         buf.as_mut_ptr() as *mut c_char,
-                        buf.len() as i32,
+                        needed_i32,
                         false,
                         false,
                     )
@@ -528,7 +598,7 @@ mod linked {
         }
 
         fn token_piece_bytes(&self, token: TokenId) -> Vec<u8> {
-            if self.vocab.is_null() {
+            if self.vocab.is_null() || token < 0 || token >= self.n_vocab {
                 return Vec::new();
             }
             let mut buf = [0_u8; 256];
@@ -543,14 +613,19 @@ mod linked {
                 )
             };
             if n < 0 {
-                let needed = (-n) as usize;
+                let Some(needed) = n.checked_neg().and_then(|v| usize::try_from(v).ok()) else {
+                    return Vec::new();
+                };
+                let Ok(needed_i32) = i32::try_from(needed) else {
+                    return Vec::new();
+                };
                 let mut large = vec![0_u8; needed];
                 let n2 = unsafe {
                     ffi::llama_token_to_piece(
                         self.vocab,
                         token,
                         large.as_mut_ptr() as *mut c_char,
-                        large.len() as i32,
+                        needed_i32,
                         0,
                         false,
                     )
@@ -589,7 +664,8 @@ mod linked {
             let ctx = self.ctx;
             let batch = self.batch;
             let mem = self.mem;
-            let n_vocab = self.n_vocab.max(0) as usize;
+            let n_vocab_i32 = self.n_vocab;
+            let n_vocab = n_vocab_i32.max(0) as usize;
             let n_ctx = self.n_ctx();
             let batch_limit = self.n_batch().max(1) as usize;
 
@@ -603,6 +679,9 @@ mod linked {
                     unsafe { ffi::llama_batch_ext_clear(batch) };
                     let chunk_len = chunk.len();
                     for (offset, &tok) in chunk.iter().enumerate() {
+                        if tok < 0 || tok >= n_vocab_i32 {
+                            return Err(-1);
+                        }
                         let idx = unsafe { ffi::llama_batch_ext_add_token(batch, active_seq, tok) };
                         if idx < 0 {
                             return Err(idx);

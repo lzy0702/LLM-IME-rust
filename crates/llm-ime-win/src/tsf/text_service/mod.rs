@@ -37,9 +37,11 @@ use crate::ipc::{BackendWorker, WorkerEvent};
 use crate::sta_cell::StaCell;
 use crate::system::diagnostics::remove_crash_dump_handler;
 use crate::system::runtime_paths::{default_session_pipe_path, normalize_pipe_name};
-use crate::tsf::composition::{CompositionController, CompositionOpResult, CompositionWriteState};
+use crate::tsf::composition::{
+    CompositionController, CompositionOpResult, CompositionWriteState, same_com_object,
+};
 use crate::ui::CandidateWindow;
-use crate::ui::caret_position::resolve_caret_rect;
+use crate::ui::caret_position::resolve_caret_rect_with_composition;
 use crate::ui::uiless_element::CandidateUiElement;
 
 /// Async layout-reposition message posted from `ITfTextLayoutSink::OnLayoutChange`
@@ -292,6 +294,37 @@ impl TextService {
             .get()
             .ok()
             .and_then(|c| c.borrow().pending_select.clone())
+    }
+
+    pub fn last_caret_rect_for_test(&self) -> Option<RectI> {
+        self.ui.get().ok().and_then(|c| c.borrow().last_caret_rect)
+    }
+
+    pub(crate) fn clear_last_caret_rect(&self) {
+        if let Ok(ui_cell) = self.ui.get() {
+            ui_cell.borrow_mut().last_caret_rect = None;
+        }
+    }
+
+    pub(crate) fn ensure_layout_sink_for_context(&self, ctx: &ITfContext) {
+        if !self.active.get().map(|c| c.get()).unwrap_or(false) {
+            return;
+        }
+        let cur_layout_ctx = match (self.tsf.get(), self.text_layout_cookie.get()) {
+            (Ok(tsf_cell), Ok(cookie_cell)) if cookie_cell.get() != TF_INVALID_COOKIE => {
+                tsf_cell.borrow().text_layout_context.clone()
+            }
+            _ => None,
+        };
+        if cur_layout_ctx
+            .as_ref()
+            .is_some_and(|cur| same_com_object(cur, ctx))
+        {
+            return;
+        }
+        let _ = lifecycle::invoke_with_bridge(&self.callback_bridge, |svc| {
+            lifecycle::update_text_layout_sink(svc, Some(ctx));
+        });
     }
 
     pub fn apply_worker_event_for_test(
@@ -660,6 +693,32 @@ impl TextService {
     }
 
     pub(crate) fn current_input_context(&self) -> Option<ITfContext> {
+        // While a composition is active, its owning `ITfContext` (or `candidate_context`) is
+        // authoritative so async `WM_BACKEND_RESULT` / mouse-click commits never overwrite
+        // `candidate_context` with a different `GetFocus().GetTop()` context.
+        if let Some(comp_ctx) = self
+            .composition
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().active_context())
+        {
+            return Some(comp_ctx);
+        }
+        let is_composing = self
+            .input
+            .get()
+            .map(|c| c.borrow().composing())
+            .unwrap_or(false);
+        if is_composing {
+            if let Some(cand_ctx) = self
+                .tsf
+                .get()
+                .ok()
+                .and_then(|c| c.borrow().candidate_context.clone())
+            {
+                return Some(cand_ctx);
+            }
+        }
         let tm = self
             .tsf
             .get()
@@ -681,12 +740,28 @@ impl TextService {
     }
 
     pub(crate) fn set_candidate_context(&self, ctx: Option<&ITfContext>) {
+        let prev_ctx = self
+            .tsf
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().candidate_context.clone());
+        let context_changed = match (prev_ctx.as_ref(), ctx) {
+            (Some(prev), Some(next)) => !same_com_object(prev, next),
+            (None, None) => false,
+            _ => true,
+        };
+        if context_changed {
+            self.clear_last_caret_rect();
+        }
         if let Ok(tsf_cell) = self.tsf.get() {
             let mut tsf = tsf_cell.borrow_mut();
             tsf.candidate_context = ctx.cloned();
             if let Some(c) = ctx {
                 tsf.focused_context = Some(c.clone());
             }
+        }
+        if let Some(c) = ctx {
+            self.ensure_layout_sink_for_context(c);
         }
     }
 
@@ -998,6 +1073,7 @@ impl TextService {
             cand_win.is_visible(),
             cand_win.has_items(),
         ) {
+            self.on_candidate_layout_message();
             return;
         }
 
@@ -1020,6 +1096,7 @@ impl TextService {
             if let Ok(tsf_cell) = self.tsf.get() {
                 tsf_cell.borrow_mut().candidate_context = None;
             }
+            self.clear_last_caret_rect();
             return;
         }
 
@@ -1092,12 +1169,18 @@ impl TextService {
         }
 
         if let Some(ctx) = cand_ctx.as_ref() {
+            self.ensure_layout_sink_for_context(ctx);
             self.position_and_show_candidate_window(ctx, &cand_win);
         }
     }
 
     fn position_and_show_candidate_window(&self, ctx: &ITfContext, cand_win: &CandidateWindow) {
         let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+        let active_comp = self
+            .composition
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().composition_for_context(ctx));
         let (last_caret, cand_hwnd) = self
             .ui
             .get()
@@ -1112,18 +1195,26 @@ impl TextService {
             })
             .unwrap_or((None, HWND::default()));
 
-        let (caret, host_hwnd) = resolve_caret_rect(ctx, cid, last_caret, cand_hwnd);
-        if let Ok(ui_cell) = self.ui.get() {
-            ui_cell.borrow_mut().last_caret_rect = Some(caret);
+        let res = resolve_caret_rect_with_composition(
+            ctx,
+            active_comp.as_ref(),
+            cid,
+            last_caret,
+            cand_hwnd,
+        );
+        if res.from_live_caret {
+            if let Ok(ui_cell) = self.ui.get() {
+                ui_cell.borrow_mut().last_caret_rect = Some(res.rect);
+            }
         }
-        if cand_win.create(host_hwnd).is_err() {
+        if cand_win.create(res.host_hwnd).is_err() {
             cand_win.hide();
             return;
         }
         if let Ok(ui_cell) = self.ui.get() {
             ui_cell.borrow_mut().candidate_hwnd = cand_win.hwnd();
         }
-        if cand_win.show_at(caret, true).is_err() {
+        if cand_win.show_at(res.rect, true).is_err() {
             cand_win.hide();
         }
     }
@@ -1158,6 +1249,11 @@ impl TextService {
                     .or_else(|| tsf.focused_context.clone())
             })?;
         let cid = self.client_id.get().map(|c| c.get()).unwrap_or(0);
+        let active_comp = self
+            .composition
+            .get()
+            .ok()
+            .and_then(|c| c.borrow().composition_for_context(&ctx));
         let cand_hwnd_live = self
             .candidate_window
             .get()
@@ -1176,11 +1272,19 @@ impl TextService {
                 )
             })
             .unwrap_or((None, HWND::default()));
-        let (caret, _host) = resolve_caret_rect(&ctx, cid, last_caret, cand_hwnd);
-        if let Ok(ui_cell) = self.ui.get() {
-            ui_cell.borrow_mut().last_caret_rect = Some(caret);
+        let res = resolve_caret_rect_with_composition(
+            &ctx,
+            active_comp.as_ref(),
+            cid,
+            last_caret,
+            cand_hwnd,
+        );
+        if res.from_live_caret {
+            if let Ok(ui_cell) = self.ui.get() {
+                ui_cell.borrow_mut().last_caret_rect = Some(res.rect);
+            }
         }
-        Some(caret)
+        Some(res.rect)
     }
 }
 
