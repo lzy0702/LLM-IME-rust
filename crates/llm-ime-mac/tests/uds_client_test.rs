@@ -22,7 +22,7 @@ fn unique_socket_path(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    std::env::temp_dir().join(format!("llm-ime-mac-{tag}-{}-{nanos}.sock", std::process::id()))
+    PathBuf::from("/tmp").join(format!("lime-{tag}-{}-{nanos}.sock", std::process::id()))
 }
 
 fn read_client_frame(stream: &mut impl Read) -> std::io::Result<ClientFrame> {

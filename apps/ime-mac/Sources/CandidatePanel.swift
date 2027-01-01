@@ -252,6 +252,8 @@ final class CandidatePanel {
     }
 
     func hide() {
+        lastCaretSessionId = nil
+        lastValidCaretRect = .zero
         panel.orderOut(nil)
     }
 

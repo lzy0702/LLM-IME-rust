@@ -599,7 +599,12 @@ fn deactivate_session_preserves_backend_slot_and_explicit_reset_clears_active_sl
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, Mutex, mpsc};
 
-    let root = make_temp_dir("keep-slot");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = PathBuf::from("/tmp").join(format!("lime-ks-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).expect("create short /tmp dir for keep-slot test");
     let data_dir = root.join("data");
     let bundled_dir = root.join("bundled");
     fs::create_dir_all(&bundled_dir).unwrap();

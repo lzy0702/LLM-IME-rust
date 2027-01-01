@@ -67,6 +67,9 @@ fn main() {
                     "libllama.a",
                     "libggml.a",
                     "libggml-base.a",
+                    "libllama.dylib",
+                    "libggml.dylib",
+                    "libggml-base.dylib",
                 ] {
                     let lib_path = search.join(lib_name);
                     if lib_path.is_file() {
