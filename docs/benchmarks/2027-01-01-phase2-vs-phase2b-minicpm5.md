@@ -71,6 +71,8 @@
 | `dgpu` | `burst-70ms` | `phase2` | 3/3 | 104.49 | - | 104.25 | - | 0.1819 | 74.08 | 77.78 | 1.47 | 11.8% |
 | `dgpu` | `burst-70ms` | **`phase2b`** | **2/3** | **211.10** | **+102.0%** | **211.10** | **+102.5%** | **0.3579** | **71.12** | **73.34** | **2.90** | **33.0%** |
 
+> 注：上表中位数基于**全部 3 轮**（含 `NOISY` 轮）计算。仅按 `OK` 轮次统计时，以下两处数值有所不同：`phase2b / cpu / burst-70ms`（2/3 OK）为 **`374.87 mJ/phys_key`**（全 3 轮 `298.92`）；`phase2b / dgpu / burst-70ms`（2/3 OK）为 **`186.36 mJ/phys_key`**（全 3 轮 `211.10`）。此外 `phase2b / cpu / paced-150ms` 仅 `1/3 OK`（`n=1`），正式对外口径建议补跑高漂移组至 `3/3 OK`。
+
 ### 2.2 全部 36 次采样明细（`r1..r3`）
 
 | Config | Device | Scenario | Repeat | Status | Phys/Comp/Cancel | mJ/phys_key | mJ/comp_key | J/char | Idle W | Active W | Net ΔW | Drift | P50 / P95 / P99 (ms) |
@@ -146,6 +148,8 @@
 | `long_ctx_trim` | 6 | 5/6 | 83.33% | 6/6 | 100.00% | 0 | trim-02a(不再!=不在) |
 | **TOTAL** | **104** | **84/104** | **80.77%** | **102/104** | **98.08%** | **7** | |
 
+> 注：`domain_tech` 的 `6` 次 `Forbidden Fires`（及 `homo_null` 的 `1` 次）均为普通同音干扰词（如 `亮化`、`现成`、`取笑`、`言辞` 等）仍留在 Top-5 的第 2–5 位，而非投毒或安全红线（`domain_tech` `ACC1 = 12/14`；`user_lex_ab` 投毒触发为 `0`，`real_model_gates` 红线为 `0/11`）。
+
 ### 3.2 20 对上下文同音最小对明细（`homo_ctx_pair`）
 
 | Pair | Keys | Side A Gold -> Top1 | Side B Gold -> Top1 | Both Pass |
@@ -193,9 +197,10 @@
 ### 4.2 实验局限与注意事项
 
 1. **空闲漂移噪声**：Layer 3 共 36 轮中有 **8 轮**空闲漂移超过 `15%`（已标记 `NOISY`），解读能耗变化时应结合 `OK` 轮数与设备间量级综合判断。
-2. **`phase2` 基线水位残留差异**：`phase2` 的 `cpu/burst-70ms` r2–r3 与 `igpu/paced-150ms` r1–r3 采集于隔离后端修复前，受跨客户端取消水位残留影响出现了额外的 `cancelledKeys`；`phase2b` 全量使用独立隔离进程。
+2. **`phase2` 基线水位残留差异**：`phase2` 的 Layer 3 `cpu/burst-70ms` r2–r3 与 `igpu/paced-150ms` r1–r3 采集于隔离后端修复前，受跨客户端取消水位残留影响出现了额外的 `cancelledKeys`；同理 Layer 2 中 `phase2 / igpu / max-throughput` 有 `101/378` 键被取消（`P95 = 9.33 ms`），与 `phase2b`（`0` 取消、`29.20 ms`）并非同口径对比。`phase2b` 全量使用独立隔离进程。
 3. **`igpu` 噪声底限制**：Intel Arc `GT Cores` 绝对功耗仅 `0.12 ~ 0.37 W`，被 ~`41 ~ 48 W` 的 CPU Package 桌面空闲起伏淹没，导致 `net(pkg)` 口径下截断为 `0.00 mJ`。
 4. **覆盖范围**：本报告覆盖 Layer 2 + Layer 3（`backend-pipe`）+ 104 例质量集，尚未包含 Layer 1（`e2e-gui`）与 C++ 0.9.2（OpenVINO）基线横向对比。
+5. **后续优化方向**：Intel Arc Vulkan 在 Mode D 下的尾延迟偏高（`paced-150ms` P95 `443.55 ms`、`burst-70ms` P95 `436.37 ms`），后续可在 `trie_rescorer.rs` 中为 Vulkan iGPU 单独收紧 `GPU_MAX_TRIE_NODES` 预算；质量侧 13 对未双通最小对主要为高频静态先验压过上下文条件概率（如 `不再/不在`），可针对性调优融合权重与门控阈值。
 
 ### 4.3 复现方式
 

@@ -231,6 +231,7 @@ Apple Silicon（M1–M4）macOS 适配当前在独立验证分支 `feat/macos-ar
 - [docs/roadmap.md](docs/roadmap.md) — 当前开发状态与后续路线图
 - [docs/superpowers/specs/2026-12-31-rust-rewrite-design.md](docs/superpowers/specs/2026-12-31-rust-rewrite-design.md) — Rust 全量重写架构设计
 - [docs/superpowers/specs/2026-12-31-e2e-latency-energy-bench.md](docs/superpowers/specs/2026-12-31-e2e-latency-energy-bench.md) — 端到端延迟与能耗评测设计
+- [docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5.md](docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5.md) — Phase 2 vs Phase 2B 延迟、能耗与质量评测报告（MiniCPM5-1B）
 - [scripts/bench/RUNBOOK.md](scripts/bench/RUNBOOK.md) — 基准测试执行手册
 - [docs/punctuation.md](docs/punctuation.md) — 全角/半角/自动标点设计
 - [docs/backend-cpp.md](docs/backend-cpp.md) — 旧 C++ 后端参考说明

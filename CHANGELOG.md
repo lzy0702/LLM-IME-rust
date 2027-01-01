@@ -30,7 +30,7 @@
 - **Rust 全量重写**：引入 Rust TSF 前端（`apps/ime-rs`、`crates/llm-ime-win`、`crates/llm-ime-fe-core`）、纯 Rust 二进制 `LIM2` 协议（`crates/llm-ime-proto`）与纯 Rust 后端（`apps/backend-rs`、`crates/llm-ime-be-core`、`crates/llm-ime-llama`，支持 CPU / Vulkan / CUDA）。
 - **Mode D 树状注意力重排与多槽上下文**：新增基于 KV 多槽的树状注意力候选重排与上下文管理，Web `/admin` 开放 `contextSlots`（1–8）调节，并修复 Electron/Chromium 组合态光标跟随问题。
 - **CI 与工具链修复**：修复 Rust 1.100+ 下 `LlmIme.dll` 误导出 `DllMain` 的问题；补充 3 层端到端键击延迟与能耗评测套件（`scripts/bench`）。
-- **文档更新**：同步更新 `README.md`、`docs/roadmap.md` 等文档并移除过时的原作者归属链接。
+- **文档与评测**：发布脱敏后的 Phase 2 vs Phase 2B 延迟、能耗与质量评测报告（[docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5.md](docs/benchmarks/2027-01-01-phase2-vs-phase2b-minicpm5.md)）并补充统计口径说明；同步更新 `README.md`、`docs/roadmap.md` 等文档并移除过时的原作者归属链接。
 
 ## [0.9.2] - 2026-12-18
 
