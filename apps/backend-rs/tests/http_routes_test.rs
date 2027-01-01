@@ -295,7 +295,8 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
 
     // 5. POST /api/settings invalid patches -> 400 and disk untouched
     for bad in [
-        json!({ "contextSlots": 2 }),
+        json!({ "contextSlots": 0 }),
+        json!({ "contextSlots": 9 }),
         json!({ "pageSize": 0 }),
         json!({ "model": "ghost.gguf" }),
     ] {
@@ -306,7 +307,7 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
     assert!(!session_env_path.exists());
     assert_eq!(settings_rx.borrow().epoch, initial_epoch);
 
-    // Valid POST /api/settings updates device, contextSize, model and bumps watch epoch
+    // Valid POST /api/settings updates device, contextSize, contextSlots (1..=8), model and bumps watch epoch
     let resp = send_raw_request(
         port,
         "POST",
@@ -315,6 +316,7 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
         &json!({
             "device": "igpu",
             "contextSize": 2048,
+            "contextSlots": 6,
             "model": "beta.gguf"
         })
         .to_string(),
@@ -322,20 +324,68 @@ async fn http_all_17_routes_hidden_status_fields_and_250ms_quit_flush() {
     .await;
     assert_eq!(resp.status, 200, "body: {}", resp.body);
     let saved = resp.json();
+    assert_eq!(saved["settings"]["contextSlots"], 6);
     assert_eq!(saved["deviceSync"]["changed"], true);
     assert_eq!(saved["contextSync"]["changed"], true);
+    assert_eq!(saved["contextSync"]["restartRequired"], true);
     assert_eq!(saved["modelSync"]["changed"], true);
     assert_eq!(saved["modelSync"]["cleared"], false);
     assert!(settings_path.exists());
     let env_text = fs::read_to_string(&session_env_path).expect("read backend-launch.env");
     assert!(env_text.contains("LLM_IME_DEVICE=igpu"));
     assert!(env_text.contains("LLM_IME_CTX=2048"));
-    assert!(env_text.contains("LLM_IME_SLOTS=1"));
+    assert!(env_text.contains("LLM_IME_SLOTS=6"));
     assert!(env_text.contains("LLM_IME_MODEL="));
     assert!(env_text.contains("beta.gguf"));
     assert!(settings_rx.changed().await.is_ok());
     let epoch_after_set = settings_rx.borrow_and_update().epoch;
     assert!(epoch_after_set > initial_epoch);
+
+    // Re-applying contextSlots=6 keeps env unchanged (changed=false) while restartRequired stays true
+    // because running mock engine has context_slots() == 1 != applied (6).
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "contextSlots": 6 }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let repeat_pending = resp.json();
+    assert_eq!(repeat_pending["contextSync"]["changed"], false);
+    assert_eq!(repeat_pending["contextSync"]["restartRequired"], true);
+    assert!(settings_rx.changed().await.is_ok());
+    let epoch_after_repeat = settings_rx.borrow_and_update().epoch;
+    assert!(epoch_after_repeat > epoch_after_set);
+
+    // Restoring running values (4096, 1) and repeating once yields changed=false, restartRequired=false.
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "contextSize": 4096, "contextSlots": 1 }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert!(settings_rx.changed().await.is_ok());
+    let _ = settings_rx.borrow_and_update().epoch;
+
+    let resp = send_raw_request(
+        port,
+        "POST",
+        "/api/settings",
+        &[],
+        &json!({ "contextSize": 4096, "contextSlots": 1 }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let synced_running = resp.json();
+    assert_eq!(synced_running["contextSync"]["changed"], false);
+    assert_eq!(synced_running["contextSync"]["restartRequired"], false);
+    assert!(settings_rx.changed().await.is_ok());
+    let epoch_after_set = settings_rx.borrow_and_update().epoch;
 
     // model: "" clears LLM_IME_MODEL line
     let resp = send_raw_request(

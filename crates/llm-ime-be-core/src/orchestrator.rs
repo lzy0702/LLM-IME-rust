@@ -26,6 +26,10 @@ use crate::pinyin::{
     pinyin_segmentations_with_scores,
 };
 use crate::stats::{InputLogSnapshot, InputStats, now_ms};
+use crate::trie_rescorer::{
+    RescoreOutcome, SpeculativeTrieCache, TrieCancelledError, gather_mixed_proposals,
+    gather_pure_proposals, max_candidates_for_backend, mode_d_supported, rescore_and_fuse,
+};
 use crate::user_lexicon::UserLexicon;
 use crate::utf8::align_utf8_token_start;
 
@@ -38,9 +42,11 @@ pub const MAX_KV_SNAPSHOTS: usize = 4;
 
 const DECODE_RESERVE_TOKENS: usize = 64;
 const MIN_USER_TAIL_TOKENS: usize = 512;
-const PROMPT_USER_WORDS_CAP: usize = 50;
+pub const PROMPT_USER_WORDS_CAP: usize = 32;
 
-pub const BASE_PROMPT: &str = "你是中英文输入法引擎。把上下文的最后一段文字当作用户正在写的半句话，直接续写最可能出现的下一两个字或词，不要回答、不要解释。英文单词、品牌名和技术术语（如 nvidia、gpu、powershell）是句子里的实体：先理解它们的含义，再选择合适的中文同音词，例如「极限不在nvidia」用「不在」（位置或存在），不用「不再」（动作停止或重复）。中文候选应当符合现代汉语习惯，英文部分原样保留。";
+pub const BASE_PROMPT: &str = "你是中英文输入法语境评分与文本续写引擎，覆盖日常交流、技术文档与代码命令场景。只负责紧接未写完的正文继续往下写，严禁对话回答、问候或解释。请结合前文语境、语法搭配与中英文专业术语含义，准确区分中文同音词与常见搭配。";
+
+pub const USER_PROMPT: &str = "请紧接下方正在输入的正文草稿末尾，直接续写最自然的后续字词：";
 
 /// Retention policy used by `trim_context_if_needed`: how many of the most recent committed
 /// user tokens survive a trim. Targets 25% of the generation window (`max_count = n_ctx - 64`)
@@ -181,6 +187,7 @@ struct SessionState {
     last_context: String,
     kv: Vec<u8>,
     has_kv: bool,
+    resident_slot: Option<i32>,
     updated_at_ms: u64,
 }
 
@@ -188,6 +195,7 @@ impl SessionState {
     fn from_prompt(
         prompt_tokens: &[TokenId],
         prompt_result: &[f32],
+        resident_slot: Option<i32>,
         updated_at_ms: u64,
     ) -> Self {
         Self {
@@ -198,6 +206,7 @@ impl SessionState {
             last_context: String::new(),
             kv: Vec::new(),
             has_kv: false,
+            resident_slot,
             updated_at_ms,
         }
     }
@@ -325,6 +334,13 @@ struct CoreState<E: InferenceEngine> {
     charset_mode: CharsetMode,
     ready_at_ms: u64,
 
+    resident_slot_cap: usize,
+    resident_slots: Vec<Option<String>>,
+    slot_last_touch: Vec<u64>,
+    slot_lru_clock: u64,
+    trie_cache: SpeculativeTrieCache,
+    last_rescore_outcome: RescoreOutcome,
+
     sessions: BTreeMap<String, SessionState>,
     user_lexicon: UserLexicon,
     user_words_path: Option<PathBuf>,
@@ -352,6 +368,38 @@ fn prompt_prefix_in_kv<E: InferenceEngine>(
 ) -> bool {
     let prompt_pos = prompt.len() as KvPos;
     engine.n_past() >= prompt_pos && context.len() >= prompt.len() && context.starts_with(prompt)
+}
+
+fn prompt_prefix_in_kv_slot<E: InferenceEngine>(
+    engine: &E,
+    slot: i32,
+    prompt: &[TokenId],
+    context: &[TokenId],
+) -> bool {
+    let prompt_pos = prompt.len() as KvPos;
+    engine.slot_n_past(slot) >= prompt_pos
+        && context.len() >= prompt.len()
+        && context.starts_with(prompt)
+}
+
+fn detect_single_think_token<E: InferenceEngine>(engine: &E) -> Option<TokenId> {
+    let toks = engine.tokenize("<think>", false, true);
+    if toks.len() != 1 {
+        return None;
+    }
+    let tok = toks[0];
+    if tok < 0 {
+        return None;
+    }
+    if toks == engine.tokenize("think", false, false) {
+        return None;
+    }
+    let piece = engine.token_piece_bytes(tok);
+    if piece.is_empty() || piece == b"<think>" {
+        Some(tok)
+    } else {
+        None
+    }
 }
 
 fn tail_last_chars(s: &str, max_chars: usize) -> &str {
@@ -397,25 +445,73 @@ impl<E: InferenceEngine> CoreState<E> {
         tail_last_chars(&self.committed_tail, 64)
     }
 
-    fn save_live_session(&mut self) {
-        let key = self.active_key().to_string();
-        let kv = self.engine.save_seq_state();
-        let has_kv = !kv.is_empty();
-        let now = now_ms();
-        let session = self.sessions.entry(key).or_insert_with(|| {
-            SessionState::from_prompt(&self.prompt_tokens, &self.prompt_result, now)
-        });
-        session.context_tokens = self.context_tokens.clone();
-        session.commit_offset = self.commit_offset;
-        session.last_result = self.last_result.clone();
-        session.committed_tail = self.committed_tail.clone();
-        session.last_context = self.last_context.clone();
-        session.kv = kv;
-        session.has_kv = has_kv;
-        session.updated_at_ms = now;
+    fn clear_transient_branches(&mut self) {
+        self.trie_cache.clear_with_engine(&mut self.engine);
     }
 
-    fn load_session_state(&mut self, id: &str) -> bool {
+    fn touch_resident_slot(&mut self, slot: usize) {
+        if slot < self.slot_last_touch.len() {
+            self.slot_lru_clock = self.slot_lru_clock.saturating_add(1);
+            self.slot_last_touch[slot] = self.slot_lru_clock;
+        }
+    }
+
+    /// Moves the active session's live metadata back into `self.sessions[active_key]` while
+    /// keeping its KV resident in `active_slot` (0 bytes of KV serialization, 0 `Vec<f32>` clones).
+    fn park_active_session_metadata(&mut self, now: u64) {
+        let key = self.active_key().to_string();
+        let slot = self.engine.active_slot();
+        let prompt_tokens = &self.prompt_tokens;
+        let prompt_result = &self.prompt_result;
+        let session = self.sessions.entry(key.clone()).or_insert_with(|| {
+            SessionState::from_prompt(prompt_tokens, prompt_result, Some(slot), now)
+        });
+        session.context_tokens = std::mem::take(&mut self.context_tokens);
+        session.commit_offset = self.commit_offset;
+        session.last_result = std::mem::take(&mut self.last_result);
+        session.committed_tail = std::mem::take(&mut self.committed_tail);
+        session.last_context = std::mem::take(&mut self.last_context);
+        session.resident_slot = Some(slot);
+        session.updated_at_ms = now;
+        if (slot as usize) < self.resident_slots.len() {
+            self.resident_slots[slot as usize] = Some(key);
+        }
+    }
+
+    fn find_prompt_donor_slot(&self, exclude_slot: i32) -> Option<i32> {
+        for (idx, owner_opt) in self.resident_slots.iter().enumerate() {
+            let slot = idx as i32;
+            if slot == exclude_slot {
+                continue;
+            }
+            let Some(owner_id) = owner_opt else {
+                continue;
+            };
+            let valid = if owner_id == self.active_key() && !self.context_tokens.is_empty() {
+                prompt_prefix_in_kv_slot(
+                    &self.engine,
+                    slot,
+                    &self.prompt_tokens,
+                    &self.context_tokens,
+                )
+            } else if let Some(s) = self.sessions.get(owner_id) {
+                prompt_prefix_in_kv_slot(
+                    &self.engine,
+                    slot,
+                    &self.prompt_tokens,
+                    &s.context_tokens,
+                )
+            } else {
+                false
+            };
+            if valid {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn load_session_state_into_active_slot(&mut self, id: &str, slot: i32) -> bool {
         let (has_kv, kv) = match self.sessions.get_mut(id) {
             Some(session) => {
                 if !session.has_kv || session.kv.is_empty() {
@@ -430,37 +526,56 @@ impl<E: InferenceEngine> CoreState<E> {
         if !has_kv {
             return false;
         }
-        let loaded = self.engine.load_seq_state(&kv);
-        // `kv` is already cleared from `session.kv` and dropped on scope exit,
-        // freeing the duplicate buffer immediately on both success and failure.
+        let loaded = self.engine.load_seq_state_slot(slot, &kv);
         drop(kv);
         if !loaded {
             self.context_tokens.clear();
             self.committed_tail.clear();
             self.last_context.clear();
             self.commit_offset = 0;
-            self.engine.set_n_past(0);
+            self.engine.seq_rm_slot(slot, 0, -1);
+            self.engine.set_slot_n_past(slot, 0);
             return false;
         }
-        if let Some(session) = self.sessions.get(id) {
-            self.context_tokens = session.context_tokens.clone();
+        if let Some(session) = self.sessions.get_mut(id) {
+            self.context_tokens = std::mem::take(&mut session.context_tokens);
             self.commit_offset = session.commit_offset;
-            self.last_result = session.last_result.clone();
-            self.committed_tail = session.committed_tail.clone();
-            self.last_context = session.last_context.clone();
-            self.engine.set_n_past(self.context_tokens.len() as KvPos);
+            self.last_result = std::mem::take(&mut session.last_result);
+            self.committed_tail = std::mem::take(&mut session.committed_tail);
+            self.last_context = std::mem::take(&mut session.last_context);
+            session.resident_slot = Some(slot);
+            self.engine
+                .set_slot_n_past(slot, self.context_tokens.len() as KvPos);
         }
         true
     }
 
-    /// Fallback when a session has no KV snapshot or its snapshot was corrupt.
-    /// Always runs with `cancel = None` so session cancellation never corrupts KV state.
-    fn replay_session(&mut self, id: &str) {
+    /// Fallback when a session is newly created, has no cold KV snapshot, or its snapshot was
+    /// corrupt. Shares the prompt prefix in-place or via `seq_cp_slot` from a resident donor slot
+    /// whenever possible (zero prompt recompute!), falling back to `eval_next(&prompt_tokens)`
+    /// only if no valid donor exists. Always runs with `cancel = None`.
+    fn replay_session_on_active_slot(
+        &mut self,
+        id: &str,
+        slot: i32,
+        slot_has_valid_prompt_prefix: bool,
+        donor_slot: Option<i32>,
+    ) {
         let prompt_pos = self.prompt_tokens.len() as KvPos;
-        if prompt_prefix_in_kv(&self.engine, &self.prompt_tokens, &self.context_tokens) {
-            self.engine.seq_rm(prompt_pos, -1);
+        if slot_has_valid_prompt_prefix && self.engine.slot_n_past(slot) >= prompt_pos {
+            self.engine.seq_rm_slot(slot, prompt_pos, -1);
+        } else if let Some(donor) = donor_slot.filter(|&d| d != slot) {
+            self.engine.seq_rm_slot(slot, 0, -1);
+            if self.prompt_tokens.is_empty() {
+                self.engine.set_slot_n_past(slot, 0);
+            } else if self.engine.seq_cp_slot(donor, slot, 0, prompt_pos) {
+                self.engine.set_slot_n_past(slot, prompt_pos);
+            } else {
+                self.engine.seq_rm_slot(slot, 0, -1);
+                let _ = self.engine.eval_next(&self.prompt_tokens, None);
+            }
         } else {
-            self.engine.seq_rm(0, -1);
+            self.engine.seq_rm_slot(slot, 0, -1);
             if !self.prompt_tokens.is_empty() {
                 let _ = self.engine.eval_next(&self.prompt_tokens, None);
             }
@@ -499,13 +614,22 @@ impl<E: InferenceEngine> CoreState<E> {
                 }
             }
         }
-        self.committed_tail = committed_tail.clone();
+        self.committed_tail = committed_tail;
 
         if let Some(session) = self.sessions.get_mut(id) {
-            session.context_tokens = self.context_tokens.clone();
-            session.commit_offset = self.commit_offset;
-            session.last_result = self.last_result.clone();
-            session.committed_tail = committed_tail;
+            session.resident_slot = Some(slot);
+            session.kv.clear();
+            session.has_kv = false;
+        }
+    }
+
+    fn detach_and_free_resident_slot(&mut self, slot: i32) {
+        let idx = slot as usize;
+        if idx < self.resident_slots.len() {
+            self.resident_slots[idx] = None;
+        }
+        if slot != self.engine.active_slot() {
+            self.engine.seq_rm_slot(slot, 0, -1);
         }
     }
 
@@ -514,12 +638,24 @@ impl<E: InferenceEngine> CoreState<E> {
         let active = self.active_key().to_string();
 
         // 1. Expire inactive sessions after 15-minute TTL.
-        self.sessions.retain(|id, s| {
-            if id == &active {
-                return true;
+        let expired_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, s)| {
+                if id == &active {
+                    return None;
+                }
+                (now > s.updated_at_ms && now - s.updated_at_ms > SESSION_TTL_MS)
+                    .then_some(id.clone())
+            })
+            .collect();
+        for id in expired_ids {
+            if let Some(removed) = self.sessions.remove(&id)
+                && let Some(slot) = removed.resident_slot
+            {
+                self.detach_and_free_resident_slot(slot);
             }
-            !(now > s.updated_at_ms && now - s.updated_at_ms > SESSION_TTL_MS)
-        });
+        }
 
         // 2. Cap inactive sessions at 32 (oldest first).
         let mut inactive: Vec<(u64, String)> = self
@@ -532,11 +668,15 @@ impl<E: InferenceEngine> CoreState<E> {
             inactive.sort();
             let remove_count = inactive.len() - MAX_INACTIVE_SESSIONS;
             for (_, id) in inactive.into_iter().take(remove_count) {
-                self.sessions.remove(&id);
+                if let Some(removed) = self.sessions.remove(&id)
+                    && let Some(slot) = removed.resident_slot
+                {
+                    self.detach_and_free_resident_slot(slot);
+                }
             }
         }
 
-        // 3. Cap cached KV snapshots at 4 (oldest inactive first).
+        // 3. Cap cached cold KV snapshots at 4 (oldest inactive first).
         let mut snapshot_count = self.sessions.values().filter(|s| s.has_kv).count();
         if snapshot_count > MAX_KV_SNAPSHOTS {
             let mut oldest: Vec<(u64, String)> = self
@@ -570,37 +710,127 @@ impl<E: InferenceEngine> CoreState<E> {
             took_ms: 0.0,
             session_count: 1,
         };
-        if id != self.active_session {
-            let started = Instant::now();
-            self.save_live_session();
-            if !self.sessions.contains_key(&id) {
-                let initial = SessionState::from_prompt(
-                    &self.prompt_tokens,
-                    &self.prompt_result,
-                    now_ms(),
-                );
-                self.sessions.insert(id.clone(), initial);
-                result.created = true;
-            }
-            result.from_snapshot = self.load_session_state(&id);
-            if !result.from_snapshot {
-                self.replay_session(&id);
-            }
-            self.active_session = id.clone();
+        if id == self.active_session {
+            let active_slot = self.engine.active_slot() as usize;
+            self.touch_resident_slot(active_slot);
             if let Some(s) = self.sessions.get_mut(&id) {
                 s.updated_at_ms = now_ms();
             }
-            result.activated = true;
-            result.took_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.prune_sessions();
+            result.session_count = self.sessions.len();
+            return result;
         }
+
+        let started = Instant::now();
+        self.clear_transient_branches();
+        let switch_now = now_ms();
+        self.park_active_session_metadata(switch_now);
+
+        if !self.sessions.contains_key(&id) {
+            let initial = SessionState::from_prompt(
+                &self.prompt_tokens,
+                &self.prompt_result,
+                None,
+                switch_now,
+            );
+            self.sessions.insert(id.clone(), initial);
+            result.created = true;
+        }
+
+        // Fast path: 0ms zero-copy switch if `id` is already resident in `0..S`!
+        let existing_slot = self
+            .sessions
+            .get(&id)
+            .and_then(|s| s.resident_slot)
+            .filter(|&slot| {
+                slot >= 0
+                    && (slot as usize) < self.resident_slots.len()
+                    && self.resident_slots[slot as usize].as_deref() == Some(id.as_str())
+            });
+
+        if let Some(slot) = existing_slot {
+            self.engine.set_active_slot(slot);
+            if let Some(s) = self.sessions.get_mut(&id) {
+                self.context_tokens = std::mem::take(&mut s.context_tokens);
+                self.commit_offset = s.commit_offset;
+                self.last_result = std::mem::take(&mut s.last_result);
+                self.committed_tail = std::mem::take(&mut s.committed_tail);
+                self.last_context = std::mem::take(&mut s.last_context);
+                s.updated_at_ms = now_ms();
+            }
+            self.engine
+                .set_slot_n_past(slot, self.context_tokens.len() as KvPos);
+            self.touch_resident_slot(slot as usize);
+            result.from_snapshot = true;
+        } else {
+            // Allocate a free slot in `0..S` or evict the least-recently-used resident slot.
+            let free_idx = self.resident_slots.iter().position(Option::is_none);
+            let (target_idx, slot_had_valid_prompt_prefix) = match free_idx {
+                Some(idx) => (idx, false),
+                None => {
+                    let victim_idx = (0..self.resident_slot_cap)
+                        .min_by_key(|&i| self.slot_last_touch[i])
+                        .unwrap_or(0);
+                    let victim_slot = victim_idx as i32;
+                    let mut had_valid_prefix = false;
+                    if let Some(victim_id) = self.resident_slots[victim_idx].take() {
+                        if let Some(vs) = self.sessions.get(&victim_id) {
+                            had_valid_prefix = prompt_prefix_in_kv_slot(
+                                &self.engine,
+                                victim_slot,
+                                &self.prompt_tokens,
+                                &vs.context_tokens,
+                            );
+                        }
+                        let kv = self.engine.save_seq_state_slot(victim_slot);
+                        let has_kv = !kv.is_empty();
+                        if let Some(vs) = self.sessions.get_mut(&victim_id) {
+                            vs.kv = kv;
+                            vs.has_kv = has_kv;
+                            vs.resident_slot = None;
+                        }
+                    }
+                    (victim_idx, had_valid_prefix)
+                }
+            };
+
+            let target_slot = target_idx as i32;
+            let donor_slot = self.find_prompt_donor_slot(target_slot);
+            self.engine.set_active_slot(target_slot);
+
+            result.from_snapshot = self.load_session_state_into_active_slot(&id, target_slot);
+            if !result.from_snapshot {
+                // Note: if `load_session_state_into_active_slot` attempted a load and failed,
+                // it cleared the slot, so `slot_n_past(target_slot) == 0` disables in-place reuse.
+                self.replay_session_on_active_slot(
+                    &id,
+                    target_slot,
+                    slot_had_valid_prompt_prefix,
+                    donor_slot,
+                );
+            }
+
+            self.resident_slots[target_idx] = Some(id.clone());
+            self.touch_resident_slot(target_idx);
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.resident_slot = Some(target_slot);
+                s.updated_at_ms = now_ms();
+            }
+        }
+
+        self.active_session = id;
+        result.activated = true;
+        result.took_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.prune_sessions();
         result.session_count = self.sessions.len();
         result
     }
 
     fn reset_context_locked(&mut self) {
+        self.clear_transient_branches();
         let prompt_len = self.prompt_tokens.len();
-        self.engine.seq_rm(prompt_len as KvPos, -1);
+        let active_slot = self.engine.active_slot();
+        self.engine.seq_rm_slot(active_slot, prompt_len as KvPos, -1);
         self.last_result = self.prompt_result.clone();
         self.commit_offset = prompt_len as KvPos;
         self.context_tokens = self.prompt_tokens.clone();
@@ -608,14 +838,15 @@ impl<E: InferenceEngine> CoreState<E> {
         self.last_context.clear();
         let key = self.active_key().to_string();
         if let Some(s) = self.sessions.get_mut(&key) {
-            s.context_tokens = self.prompt_tokens.clone();
+            s.context_tokens.clear();
             s.commit_offset = prompt_len as KvPos;
-            s.last_result = self.prompt_result.clone();
+            s.last_result.clear();
             s.committed_tail.clear();
             s.last_context.clear();
             s.kv.clear();
             s.kv.shrink_to_fit();
             s.has_kv = false;
+            s.resident_slot = Some(active_slot);
             s.updated_at_ms = now_ms();
         }
     }
@@ -631,6 +862,7 @@ impl<E: InferenceEngine> CoreState<E> {
         if self.context_tokens.len() <= trigger {
             return false;
         }
+        self.clear_transient_branches();
         let prompt_len = self.prompt_tokens.len();
         let keep = compute_retained_user_tokens(prompt_len, n_ctx);
         let mut start = self.context_tokens.len().saturating_sub(keep);
@@ -640,12 +872,26 @@ impl<E: InferenceEngine> CoreState<E> {
         start = align_utf8_token_start(&self.engine, &self.context_tokens, start);
         let mut tail = self.context_tokens[start..].to_vec();
 
+        let active_slot = self.engine.active_slot();
         if prompt_prefix_in_kv(&self.engine, &self.prompt_tokens, &self.context_tokens) {
-            self.engine.seq_rm(prompt_len as KvPos, -1);
+            self.engine.seq_rm_slot(active_slot, prompt_len as KvPos, -1);
         } else {
-            self.engine.seq_rm(0, -1);
+            let donor = self.find_prompt_donor_slot(active_slot);
+            self.engine.seq_rm_slot(active_slot, 0, -1);
             if !self.prompt_tokens.is_empty() {
-                let _ = self.engine.eval_next(&self.prompt_tokens, None);
+                if let Some(d) = donor {
+                    if self
+                        .engine
+                        .seq_cp_slot(d, active_slot, 0, prompt_len as KvPos)
+                    {
+                        self.engine.set_slot_n_past(active_slot, prompt_len as KvPos);
+                    } else {
+                        self.engine.seq_rm_slot(active_slot, 0, -1);
+                        let _ = self.engine.eval_next(&self.prompt_tokens, None);
+                    }
+                } else {
+                    let _ = self.engine.eval_next(&self.prompt_tokens, None);
+                }
             }
         }
 
@@ -793,6 +1039,9 @@ impl<E: InferenceEngine> CoreState<E> {
         keys: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<RankedCandidate>, CancelledError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(CancelledError);
+        }
         let pair_fn = |a: &str, b: &str| self.assets.dict.syllable_pair_score(a, b);
         let syl_fn = |s: &str| self.assets.dict.syllable_score(s);
         let scores = ScoreCallbacks {
@@ -808,38 +1057,85 @@ impl<E: InferenceEngine> CoreState<E> {
             Some(last_result_snapshot.as_slice())
         };
 
-        let cancelled = std::cell::Cell::new(false);
-        let engine_cell = std::cell::RefCell::new((&mut self.engine, &mut self.last_result));
-        let model_index = &self.model_index;
-        let user_lexicon = &self.user_lexicon;
-        let assets = &self.assets;
-        let op = &self.op;
-
-        let completer = |seed: &ModelMatch, rest: &ZiIndL| -> Option<SentenceCompletion> {
-            let mut pair = engine_cell.borrow_mut();
-            let (ref mut engine, ref mut last_result) = *pair;
-            match complete_sentence_impl(*engine, model_index, last_result, seed, rest, cancel) {
-                Ok(comp) => comp,
-                Err(CancelledError) => {
-                    cancelled.set(true);
-                    None
+        let use_mode_d = mode_d_supported(&self.engine) && !last_result_snapshot.is_empty();
+        let mut cands = if use_mode_d {
+            let ce = CandidateEngine::new(
+                &self.assets.dict,
+                &self.assets.char_index,
+                Some(&self.model_index),
+            );
+            let mut base_cands = ce.generate(
+                keys,
+                &self.op,
+                last_slice,
+                None,
+                Some(&self.user_lexicon),
+                Some(&tail),
+            );
+            let max_cands = max_candidates_for_backend(self.engine.device_info().backend);
+            let (proposals, ref_syllables) = gather_pure_proposals(
+                keys,
+                &self.op,
+                &self.assets.dict,
+                Some(&self.user_lexicon),
+                &base_cands,
+                max_cands,
+            );
+            match rescore_and_fuse(
+                &mut self.engine,
+                &mut self.trie_cache,
+                self.commit_offset,
+                &last_result_snapshot,
+                &proposals,
+                ref_syllables,
+                false,
+                &tail,
+                Some(&self.user_lexicon),
+                &mut base_cands,
+                cancel,
+            ) {
+                Ok(outcome) => {
+                    self.last_rescore_outcome = outcome;
                 }
+                Err(TrieCancelledError) => return Err(CancelledError),
             }
+            base_cands
+        } else {
+            let cancelled = std::cell::Cell::new(false);
+            let engine_cell = std::cell::RefCell::new((&mut self.engine, &mut self.last_result));
+            let model_index = &self.model_index;
+            let user_lexicon = &self.user_lexicon;
+            let assets = &self.assets;
+            let op = &self.op;
+
+            let completer = |seed: &ModelMatch, rest: &ZiIndL| -> Option<SentenceCompletion> {
+                let mut pair = engine_cell.borrow_mut();
+                let (ref mut engine, ref mut last_result) = *pair;
+                match complete_sentence_impl(*engine, model_index, last_result, seed, rest, cancel)
+                {
+                    Ok(comp) => comp,
+                    Err(CancelledError) => {
+                        cancelled.set(true);
+                        None
+                    }
+                }
+            };
+
+            let ce = CandidateEngine::new(&assets.dict, &assets.char_index, Some(model_index));
+            let out = ce.generate(
+                keys,
+                op,
+                last_slice,
+                Some(&completer),
+                Some(user_lexicon),
+                Some(&tail),
+            );
+            if cancelled.get() {
+                return Err(CancelledError);
+            }
+            out
         };
 
-        let ce = CandidateEngine::new(&assets.dict, &assets.char_index, Some(model_index));
-        let mut cands = ce.generate(
-            keys,
-            op,
-            last_slice,
-            Some(&completer),
-            Some(user_lexicon),
-            Some(&tail),
-        );
-
-        if cancelled.get() {
-            return Err(CancelledError);
-        }
         self.append_english_tail(keys, &mut cands);
         self.refine_english_first(keys, &mut cands, &segs);
         Ok(cands)
@@ -850,8 +1146,95 @@ impl<E: InferenceEngine> CoreState<E> {
         split: &MixedSplit,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<RankedCandidate>, CancelledError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(CancelledError);
+        }
         let tail = self.committed_tail64().to_string();
         let last_result_snapshot = self.last_result.clone();
+        let use_mode_d = mode_d_supported(&self.engine) && !last_result_snapshot.is_empty();
+
+        if use_mode_d {
+            let assets = Arc::clone(&self.assets);
+            let op = self.op;
+            let lr_opt = Some(last_result_snapshot.as_slice());
+            let mut cands = {
+                let model_index = &self.model_index;
+                let user_lexicon = &self.user_lexicon;
+                let seg_cands = |segment_keys: &str, use_model: bool| -> Vec<RankedCandidate> {
+                    let ce =
+                        CandidateEngine::new(&assets.dict, &assets.char_index, Some(model_index));
+                    if !use_model {
+                        return ce.generate(segment_keys, &op, None, None, Some(user_lexicon), None);
+                    }
+                    ce.generate(segment_keys, &op, lr_opt, None, Some(user_lexicon), None)
+                };
+                let seg_fn = |segment_keys: &str, no_correct: bool| -> Vec<PinyinSegmentation> {
+                    let mut local_op = op;
+                    if no_correct {
+                        local_op.auto_correct = false;
+                    }
+                    let pair_fn = |a: &str, b: &str| assets.dict.syllable_pair_score(a, b);
+                    let syl_fn = |s: &str| assets.dict.syllable_score(s);
+                    let scores = ScoreCallbacks {
+                        syllable_pair_score: Some(&pair_fn),
+                        syllable_score: Some(&syl_fn),
+                    };
+                    pinyin_segmentations_with_scores(segment_keys, &local_op, &scores, 3)
+                };
+                let env = MixedEnv {
+                    dict: &assets.dict,
+                    english: &assets.english,
+                    segment_candidates: &seg_cands,
+                    segmentations: &seg_fn,
+                    lexicon: Some(user_lexicon),
+                    tail: Some(&tail),
+                };
+                build_mixed_candidates(&split.keys, split, &env)
+            };
+
+            let max_cands = max_candidates_for_backend(self.engine.device_info().backend);
+            let seg_fn = |segment_keys: &str, no_correct: bool| -> Vec<PinyinSegmentation> {
+                let mut local_op = op;
+                if no_correct {
+                    local_op.auto_correct = false;
+                }
+                let pair_fn = |a: &str, b: &str| assets.dict.syllable_pair_score(a, b);
+                let syl_fn = |s: &str| assets.dict.syllable_score(s);
+                let scores = ScoreCallbacks {
+                    syllable_pair_score: Some(&pair_fn),
+                    syllable_score: Some(&syl_fn),
+                };
+                pinyin_segmentations_with_scores(segment_keys, &local_op, &scores, 3)
+            };
+            let (proposals, ref_units) = gather_mixed_proposals(
+                split,
+                &assets.dict,
+                Some(&self.user_lexicon),
+                &seg_fn,
+                &cands,
+                max_cands,
+            );
+            match rescore_and_fuse(
+                &mut self.engine,
+                &mut self.trie_cache,
+                self.commit_offset,
+                &last_result_snapshot,
+                &proposals,
+                ref_units,
+                true,
+                &tail,
+                Some(&self.user_lexicon),
+                &mut cands,
+                cancel,
+            ) {
+                Ok(outcome) => {
+                    self.last_rescore_outcome = outcome;
+                }
+                Err(TrieCancelledError) => return Err(CancelledError),
+            }
+            return Ok(cands);
+        }
+
         let assets = &self.assets;
         let op = &self.op;
         let model_index = &self.model_index;
@@ -965,6 +1348,7 @@ impl<E: InferenceEngine> CoreState<E> {
 
     fn handle_commit(&mut self, req: CommitReq) -> (CommitOutcome, bool) {
         let _ = self.activate_session_locked(&req.session_id);
+        self.clear_transient_branches();
         let mut new_text = String::new();
         let mut nt = req.is_new;
         let last_context_before = self.last_context.clone();
@@ -1017,7 +1401,8 @@ impl<E: InferenceEngine> CoreState<E> {
                 }
 
                 if !tokens.is_empty() {
-                    self.engine.seq_rm(self.commit_offset, -1);
+                    let active_slot = self.engine.active_slot();
+                    self.engine.seq_rm_slot(active_slot, self.commit_offset, -1);
                     // Commit ALWAYS runs with cancel = None.
                     if let Some(probs) = self.engine.eval_next(&tokens, None) {
                         self.last_result = probs;
@@ -1112,9 +1497,13 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
         }
 
         let mut prompt = BASE_PROMPT.to_string();
-        let prompt_words = user_lexicon.build_prompt_words(&assets.dict, PROMPT_USER_WORDS_CAP);
+        let prompt_words = user_lexicon.build_clean_prompt_words(
+            &assets.dict,
+            &assets.char_index,
+            PROMPT_USER_WORDS_CAP,
+        );
         if !prompt_words.is_empty() {
-            prompt.push_str("\n用户词库（这些是用户常用词，应优先作为候选）：");
+            prompt.push_str("\n参考专有词（仅语境契合时采用）：");
             for (i, w) in prompt_words.iter().enumerate() {
                 if i > 0 {
                     prompt.push('、');
@@ -1123,7 +1512,10 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
             }
         }
 
-        let mut prompt_tokens = engine.build_prompt(&prompt);
+        let resident_slot_cap = (engine.context_slots().clamp(1, 8)) as usize;
+        engine.set_active_slot(0);
+
+        let mut prompt_tokens = engine.build_ime_prompt(&prompt, USER_PROMPT);
         let mut prompt_result = if prompt_tokens.is_empty() {
             Vec::new()
         } else {
@@ -1138,14 +1530,45 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
             }
         }
 
+        // `<think>` reasoning-block leak guard (e.g. MiniCPM5-1B ChatML reasoning checkpoints):
+        // if the empty-context distribution leaks > 5% mass onto `<think>`, close an empty
+        // `<think>\n</think>\n\n` block inside the immutable `prompt_tokens` prefix so subsequent
+        // `prompt_prefix_in_kv`, `trim_context_if_needed`, and `ends_with_english_text` remain
+        // 100% compatible without losing `pinyin_mass` veto calibration.
+        if !prompt_tokens.is_empty()
+            && !prompt_result.is_empty()
+            && let Some(think_tok) = detect_single_think_token(&engine)
+        {
+            let leak_prob = prompt_result
+                .get(think_tok as usize)
+                .copied()
+                .unwrap_or(0.0);
+            if leak_prob > 0.05 {
+                let mut suppress = engine.tokenize("<think>\n</think>\n\n", false, true);
+                if suppress.is_empty() {
+                    suppress = engine.tokenize("<think>\n</think>\n\n", false, false);
+                }
+                if !suppress.is_empty()
+                    && let Some(after_think) = engine.eval_next(&suppress, None)
+                {
+                    prompt_tokens.extend_from_slice(&suppress);
+                    prompt_result = after_think;
+                }
+            }
+        }
+
         let commit_offset = engine.n_past();
         let ready_at_ms = now_ms();
         let active_session = "default".to_string();
         let mut sessions = BTreeMap::new();
         sessions.insert(
             active_session.clone(),
-            SessionState::from_prompt(&prompt_tokens, &prompt_result, ready_at_ms),
+            SessionState::from_prompt(&prompt_tokens, &prompt_result, Some(0), ready_at_ms),
         );
+        let mut resident_slots = vec![None; resident_slot_cap];
+        resident_slots[0] = Some(active_session.clone());
+        let mut slot_last_touch = vec![0u64; resident_slot_cap];
+        slot_last_touch[0] = 1;
         let device = engine.device_info().clone();
         let op = PinyinOptions {
             fuzzy: settings.fuzzy,
@@ -1173,6 +1596,12 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
             punct_style: settings.punct_style,
             charset_mode: settings.charset,
             ready_at_ms,
+            resident_slot_cap,
+            resident_slots,
+            slot_last_touch,
+            slot_lru_clock: 1,
+            trie_cache: SpeculativeTrieCache::new(),
+            last_rescore_outcome: RescoreOutcome::default(),
             sessions,
             user_lexicon,
             user_words_path,
@@ -1209,8 +1638,17 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
         limit: u16,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<(Vec<WireCandidate>, u32, PunctStyle)>, BeError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Ok(None);
+        }
         let mut st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Ok(None);
+        }
         let _ = st.activate_session_locked(session_id);
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Ok(None);
+        }
         let cands = match st.generate(keys, cancel) {
             Ok(c) => c,
             Err(CancelledError) => return Ok(None),
@@ -1320,7 +1758,28 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
 
     pub fn context_slots(&self) -> u32 {
         let st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
-        st.engine.n_seq_max()
+        st.engine.context_slots()
+    }
+
+    pub fn active_slot(&self) -> i32 {
+        let st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.engine.active_slot()
+    }
+
+    pub fn session_resident_slot(&self, session_id: &str) -> Option<i32> {
+        let st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let key = st.session_key(session_id);
+        st.sessions.get(key).and_then(|s| s.resident_slot)
+    }
+
+    pub fn trie_cached_node_count(&self) -> usize {
+        let st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.trie_cache.cached_node_count()
+    }
+
+    pub fn last_rescore_outcome(&self) -> RescoreOutcome {
+        let st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_rescore_outcome.clone()
     }
 
     pub fn active_session_id(&self) -> String {
@@ -1396,9 +1855,22 @@ impl<E: InferenceEngine + 'static> BackendCore<E> {
 
     pub fn corrupt_session_kv_for_test(&self, session_id: &str, bytes: Vec<u8>) {
         let mut st = self.core_mu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = st.sessions.get_mut(session_id) {
-            s.has_kv = !bytes.is_empty();
-            s.kv = bytes;
+        let key = st.session_key(session_id).to_string();
+        let active_key = st.active_key().to_string();
+        let detached_slot = st
+            .sessions
+            .get_mut(&key)
+            .and_then(|s| {
+                s.has_kv = !bytes.is_empty();
+                s.kv = bytes;
+                if key != active_key {
+                    s.resident_slot.take()
+                } else {
+                    None
+                }
+            });
+        if let Some(slot) = detached_slot {
+            st.detach_and_free_resident_slot(slot);
         }
     }
 

@@ -1,11 +1,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use llm_ime_be_core::engine::{TrieBatchSpec, TrieEvalNode, logsumexp_f32};
 use llm_ime_be_core::{CancelToken, DeviceBackend, DeviceKind};
 use llm_ime_llama::{
     BackendDeviceEntry, GGML_DEV_TYPE_CPU, GGML_DEV_TYPE_GPU, GGML_DEV_TYPE_IGPU,
-    GPU_OFFLOAD_LAYERS, abi_layout, enumerate_statuses_from_registry_for_os, eval_next_chunked,
+    GPU_OFFLOAD_LAYERS, INTERNAL_TOTAL_SEQ_SLOTS, MAX_UNIFIED_KV_CELLS, abi_layout,
+    compute_unified_kv_cells, enumerate_statuses_from_registry_for_os, eval_next_chunked,
     last_prepared_preference, prepare_device_env, resolve_device_from_registry_for_os,
+    validate_trie_batch_spec,
 };
 use llm_ime_proto::DevicePreference;
 
@@ -382,4 +385,82 @@ fn eval_next_chunked_cancel_rolls_back_kv_atomically() {
     let sum: f32 = probs.iter().sum();
     assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
     assert!(probs[2] > probs[1] && probs[1] > probs[0]);
+}
+
+#[test]
+fn unified_kv_pool_sizing_and_trie_batch_spec_validation() {
+    assert_eq!(INTERNAL_TOTAL_SEQ_SLOTS, 32);
+
+    // 4 resident slots * 4096 + 256 headroom = 16640 unified KV cells, per_slot_ctx stays 4096.
+    let (per_slot, slots, unified) = compute_unified_kv_cells(4096, 4);
+    assert_eq!(per_slot, 4096);
+    assert_eq!(slots, 4);
+    assert_eq!(unified, 16_640);
+
+    // Clamps out-of-range context_slots into 1..=8 and caps total unified cells at MAX_UNIFIED_KV_CELLS.
+    let (per_slot_min, slots_min, unified_min) = compute_unified_kv_cells(4096, 0);
+    assert_eq!(per_slot_min, 4096);
+    assert_eq!(slots_min, 1);
+    assert_eq!(unified_min, 4_352);
+
+    let (per_slot_max, slots_max, unified_max) = compute_unified_kv_cells(8192, 99);
+    assert_eq!(per_slot_max, 8192);
+    assert_eq!(slots_max, 8);
+    assert_eq!(unified_max, MAX_UNIFIED_KV_CELLS as u32);
+
+    // Valid transient tree batch (resident slots 0..4 untouched; transient seqs 4..32 used).
+    let valid = TrieBatchSpec {
+        branch_copies: vec![(0, 4, 128), (4, 5, 129)],
+        nodes: vec![
+            TrieEvalNode {
+                token: 100,
+                pos: 128,
+                seq_ids: vec![4, 5],
+                want_logits: true,
+            },
+            TrieEvalNode {
+                token: 200,
+                pos: 129,
+                seq_ids: vec![5],
+                want_logits: false,
+            },
+        ],
+    };
+    assert!(validate_trie_batch_spec(&valid, 4096, 512, 65536, 4, 32));
+
+    // Reject copying into or decoding onto a resident slot (< context_slots = 4).
+    let mut overwrite_resident = valid.clone();
+    overwrite_resident.branch_copies[0] = (0, 3, 128);
+    assert!(!validate_trie_batch_spec(
+        &overwrite_resident,
+        4096,
+        512,
+        65536,
+        4,
+        32
+    ));
+
+    let mut decode_resident = valid.clone();
+    decode_resident.nodes[0].seq_ids = vec![2, 4];
+    assert!(!validate_trie_batch_spec(
+        &decode_resident,
+        4096,
+        512,
+        65536,
+        4,
+        32
+    ));
+
+    // Reject seq_id >= total_seq_slots (32) or token >= n_vocab.
+    let mut oob_seq = valid.clone();
+    oob_seq.nodes[1].seq_ids = vec![32];
+    assert!(!validate_trie_batch_spec(&oob_seq, 4096, 512, 65536, 4, 32));
+
+    let mut oob_tok = valid;
+    oob_tok.nodes[0].token = 65536;
+    assert!(!validate_trie_batch_spec(&oob_tok, 4096, 512, 65536, 4, 32));
+
+    // Numerically stable logsumexp handles large positive/negative logits without overflow.
+    let lse = logsumexp_f32(&[1000.0, 1000.0]);
+    assert!((lse - (1000.0 + std::f32::consts::LN_2)).abs() < 1e-4);
 }

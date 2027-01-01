@@ -138,9 +138,6 @@ fn validate_settings_patch(patch: &Map<String, Value>) -> Result<(), String> {
         {
             return Err("contextSlots 必须是 1–8 的整数".to_owned());
         }
-        if val != Some(1.0) {
-            return Err("contextSlots 当前固定为 1：引擎为单序列实现，多槽暂不生效".to_owned());
-        }
     }
     if patch
         .get("device")
@@ -414,12 +411,13 @@ pub async fn post_settings<E: InferenceEngine + 'static>(
 
         if has_context {
             let ctx_str = applied.context_size.to_string();
+            let slots_str = applied.context_slots.to_string();
             let sync = sync_env_entries(
                 &st.options.data_dir,
-                &[("LLM_IME_CTX", &ctx_str), ("LLM_IME_SLOTS", "1")],
+                &[("LLM_IME_CTX", &ctx_str), ("LLM_IME_SLOTS", &slots_str)],
             );
             let pending = applied.context_size != st.backend.context_size()
-                || 1 != st.backend.context_slots();
+                || u32::from(applied.context_slots) != st.backend.context_slots();
             body.insert(
                 "contextSync".to_owned(),
                 sync_json(&sync, sync.changed || pending, None),
@@ -489,9 +487,10 @@ pub async fn post_backend_restart<E: InferenceEngine + 'static>(
             &[("LLM_IME_DEVICE", settings.device.as_str())],
         );
         let ctx_str = settings.context_size.to_string();
+        let slots_str = settings.context_slots.to_string();
         let _ = sync_env_entries(
             &st.options.data_dir,
-            &[("LLM_IME_CTX", &ctx_str), ("LLM_IME_SLOTS", "1")],
+            &[("LLM_IME_CTX", &ctx_str), ("LLM_IME_SLOTS", &slots_str)],
         );
         if !settings.model.is_empty() {
             let catalog = st.load_catalog();

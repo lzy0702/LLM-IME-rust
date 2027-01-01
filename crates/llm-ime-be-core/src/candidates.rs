@@ -70,7 +70,7 @@ fn join_str(items: &[String], sep: &str) -> String {
 }
 
 fn tier(cand: &RankedCandidate, input_len: usize) -> u8 {
-    if cand.remain_keys.is_empty() && cand.pinyin.len() == input_len && cand.pinyin.len() > 1 {
+    if input_len > 1 && cand.remain_keys.is_empty() && cand.pinyin.len() > 1 {
         0
     } else if cand.pinyin.len() > 1 {
         1
@@ -336,8 +336,24 @@ impl<'a> CandidateEngine<'a> {
         }
 
         // Model single-token candidates ranked by context probability.
+        // Probe a wider window (64) to attach exact single-token `model_prob` to full-coverage
+        // Tier-0 dictionary words (preventing 2-char single-BPE-token homophone dead-zones when
+        // single-character tokens occupy the top-8 slots), while still emitting at most 8
+        // standalone model candidates.
         if let (Some(model), Some(probs)) = (self.model, last_result.filter(|p| !p.is_empty())) {
-            let matches = model.filter_by_pinyin(primary, probs, 8);
+            let all_matches = model.filter_by_pinyin(primary, probs, 64);
+            for cand in &mut c {
+                if cand.remain_keys.is_empty()
+                    && cand.pinyin.len() == input_len
+                    && cand.model_prob.is_none()
+                    && let Some(m) = all_matches
+                        .iter()
+                        .find(|m| m.pinyin.len() == input_len && m.text == cand.word)
+                {
+                    cand.model_prob = Some(m.prob);
+                }
+            }
+            let matches = &all_matches[..all_matches.len().min(8)];
             if let (Some(first_match), Some(comp_fn)) = (
                 matches.first().filter(|m| m.pinyin.len() < primary.len()),
                 completer,
@@ -367,7 +383,7 @@ impl<'a> CandidateEngine<'a> {
                             }
                 }
             }
-            for m in &matches {
+            for m in matches {
                 let cover_len = m.pinyin.len().min(primary.len());
                 let cover: Vec<ZiIndAndKey> =
                     primary[..cover_len].iter().map(|g| g[0].clone()).collect();
@@ -525,15 +541,20 @@ impl<'a> CandidateEngine<'a> {
         }
 
         // Homophone override gate.
+        // When a non-empty prior context (`tail`) is active, full-coverage multi-syllable single
+        // BPE tokens (e.g. 2-char `公式` vs `共识`, `不在` vs `不再`) also participate strictly via
+        // relative probability ratio (`prob / dict_prob >= 4.0` and `cost_diff <= 0.5`).
+        let has_context = tail.is_some_and(|t| !t.trim().is_empty());
         if input_len > 1
             && !ordered.is_empty()
             && !deduped.is_empty()
-            && promote_homophone(
+            && promote_homophone_with_options(
                 self.dict,
                 &ordered[0].syllables,
                 &ordered[0].word,
                 &mut deduped,
                 false,
+                has_context,
                 lexicon,
             )
         {
@@ -585,6 +606,28 @@ pub fn promote_homophone(
     allow_word_level: bool,
     overlay: Option<&UserLexicon>,
 ) -> bool {
+    promote_homophone_with_options(
+        dict,
+        syllables,
+        dict_word,
+        candidates,
+        allow_word_level,
+        false,
+        overlay,
+    )
+}
+
+/// Extended homophone promotion gate supporting contextual single-BPE-token ratio comparisons
+/// (`allow_ratio_single_token = true`) without affecting zero-context unconditioned priors.
+pub fn promote_homophone_with_options(
+    dict: &Dict,
+    syllables: &[String],
+    dict_word: &str,
+    candidates: &mut [RankedCandidate],
+    allow_word_level: bool,
+    allow_ratio_single_token: bool,
+    overlay: Option<&UserLexicon>,
+) -> bool {
     let n = syllables.len();
     if dict_word.is_empty() || n < 2 {
         return false;
@@ -596,7 +639,7 @@ pub fn promote_homophone(
         if cand.word != dict_word
             && cand.model_prob.is_some()
             && covers(cand)
-            && (allow_word_level || cand.model_sentence)
+            && (allow_word_level || cand.model_sentence || allow_ratio_single_token)
         {
             considered.push(idx);
         }
@@ -637,10 +680,11 @@ pub fn promote_homophone(
             Some(dp) if dp > 0.0 => (true, prob / dp),
             _ => (false, 0.0),
         };
+        let only_ratio_eligible = !allow_word_level && !cand.model_sentence;
         let confident = if has_ratio {
             ratio >= 4.0
         } else {
-            geomean >= 0.3
+            !only_ratio_eligible && geomean >= 0.3
         };
         if !confident {
             continue;

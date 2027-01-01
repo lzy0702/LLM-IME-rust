@@ -152,17 +152,47 @@ fn load_replay_cases(path: &std::path::Path) -> Vec<ReplayCase> {
 }
 
 fn fill_full_lexicon(lex: &mut UserLexicon) {
+    const FIRST: [char; 32] = [
+        '你', '我', '中', '今', '人', '北', '开', '测', '公', '政', '音', '线', '季', '苹', '安',
+        '银', '上', '下', '大', '小', '天', '地', '风', '云', '山', '水', '火', '木', '金', '土',
+        '东', '西',
+    ];
+    const BODY: [char; 16] = [
+        '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿', '零',
+        '元',
+    ];
     for i in 0..MAX_WORD_COUNT {
-        let word = format!("词库测试{i:05}");
+        // 4-char CJK words (injective over 0..16,384) whose characters all exist in 8105.dict.yaml
+        // so first-syllable buckets (512 words/bucket) are genuinely populated.
+        let c0 = FIRST[i & 0x1F];
+        let c1 = BODY[(i >> 5) & 0xF];
+        let c2 = BODY[(i >> 9) & 0xF];
+        let c3 = BODY[(i >> 13) & 0xF];
+        let word = format!("{c0}{c1}{c2}{c3}");
         lex.counts_mut().insert(word, ((i % 100) + 1) as u32);
     }
     for i in 0..NGRAM_MAX_PAIRS {
-        let ctx = format!("上{i:03}");
-        let next = format!("下词{i:04}");
+        // Must satisfy `ctx <= 3 chars` and `<= 8 next entries per ctx`: 512 * 8 = 4,096 pairs.
+        let ctx = format!("{:03x}", i / 8);
+        let next = format!("下词{}", BODY[i % 8]);
         lex.ngrams_mut()
             .entry(ctx)
             .or_default()
             .insert(next, ((i % 16) + 1) as u32);
+    }
+}
+
+fn fill_t8_worst_case_ngrams(lex: &mut UserLexicon) {
+    // Spec §4.7 / §5 T8 persistence gate: 4,096 legal worst-case n-gram pairs
+    // (3-char ctx, 8-char astral/CJK next, 8 entries per ctx, 10-digit count).
+    lex.counts_mut().insert("词零".to_owned(), 1);
+    for i in 0..NGRAM_MAX_PAIRS {
+        let ctx = format!("{:03x}", i / 8);
+        let next = format!("𠮷𠮷𠮷𠮷𠮷𠮷𠮷{}", i % 8);
+        lex.ngrams_mut()
+            .entry(ctx)
+            .or_default()
+            .insert(next, 2_147_483_647);
     }
 }
 
@@ -254,27 +284,58 @@ fn user_words_t1_to_t10_full_708k_dict() {
         "T5-T7 corrupt JSON load must keep ngrams empty"
     );
 
-    // T8: full capacity 16,384 words + 4,096 N-grams persist + load P95 < 30ms.
+    // T8 (spec §4.7 / §5): 4,096 worst-case N-grams section <= 384 KiB and persist+load P95 < 30ms.
+    let mut worst_ng = UserLexicon::new(true);
+    fill_t8_worst_case_ngrams(&mut worst_ng);
+    assert_eq!(
+        worst_ng.ngrams().values().map(|m| m.len()).sum::<usize>(),
+        NGRAM_MAX_PAIRS
+    );
+    let worst_path = dir.join("t8_worst_ngrams.json");
+    worst_ng
+        .persist(&worst_path, None)
+        .expect("persist T8 worst ngrams");
+    let worst_bytes = fs::metadata(&worst_path).expect("stat T8 worst").len();
+    assert!(
+        worst_bytes <= 384 * 1024 + 1024,
+        "T8 worst-case n-gram JSON exceeded budget: {worst_bytes} B"
+    );
+    let mut persist_load_ms = Vec::with_capacity(20);
+    for i in 0..20u32 {
+        worst_ng.counts_mut().insert("词零".to_owned(), i + 1);
+        let start = Instant::now();
+        worst_ng
+            .persist(&worst_path, None)
+            .expect("persist T8 worst lexicon");
+        let mut reloaded = UserLexicon::new(true);
+        assert!(reloaded.load(&worst_path, None), "reload T8 worst lexicon");
+        assert_eq!(
+            reloaded.ngrams().values().map(|m| m.len()).sum::<usize>(),
+            NGRAM_MAX_PAIRS
+        );
+        persist_load_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let pl_p95 = p95(persist_load_ms);
+    println!("T8 worst-case 4,096 n-grams persist+load P95: {pl_p95:.2} ms ({worst_bytes} B)");
+    assert!(
+        pl_p95 < 30.0,
+        "T8 persist+load P95 exceeded 30ms: {pl_p95:.2}ms"
+    );
+
+    // T8 full capacity: 16,384 words + 4,096 N-grams cold index init <= 300ms.
     let mut full = UserLexicon::new(true);
     fill_full_lexicon(&mut full);
     assert_eq!(full.counts().len(), MAX_WORD_COUNT);
     let full_pairs: usize = full.ngrams().values().map(|m| m.len()).sum();
     assert_eq!(full_pairs, NGRAM_MAX_PAIRS);
 
-    let full_path = dir.join("full_user_words.json");
-    let mut persist_load_ms = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let start = Instant::now();
-        full.persist(&full_path, None).expect("persist full lexicon");
-        let mut reloaded = UserLexicon::new(true);
-        assert!(reloaded.load(&full_path, Some(&ci)), "reload full lexicon");
-        persist_load_ms.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    let pl_p95 = p95(persist_load_ms);
-    println!("T8 full 16,384+4,096 persist+load P95: {pl_p95:.2} ms");
+    let cold_start = Instant::now();
+    let cold_hits = full.lookup_by_first_syllable(&ci, &["ce".to_owned()]);
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    println!("T8 cold index init: {cold_ms:.2} ms (hits={})", cold_hits.len());
     assert!(
-        pl_p95 < 30.0,
-        "T8 persist+load P95 exceeded 30ms: {pl_p95:.2}ms"
+        !cold_hits.is_empty() && cold_ms <= 300.0,
+        "T8 cold index init failed or exceeded 300ms: {cold_ms:.2}ms"
     );
 
     // T8: per-key CandidateEngine::generate delta (full vs empty) P95 <= 0.5ms.
@@ -367,6 +428,20 @@ mod gate_proc {
             ctx: &str,
             base_port: u16,
         ) -> Self {
+            Self::spawn_with_options(exe, model, assets, device, ctx, None, None, base_port)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn spawn_with_options(
+            exe: &Path,
+            model: &Path,
+            assets: &Path,
+            device: &str,
+            ctx: &str,
+            slots: Option<&str>,
+            user_words_fixture: Option<&Path>,
+            base_port: u16,
+        ) -> Self {
             let pid = std::process::id();
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -375,14 +450,18 @@ mod gate_proc {
             let data_dir =
                 std::env::temp_dir().join(format!("llm_ime_replay_gate_{pid}_{nanos}"));
             let _ = fs::create_dir_all(&data_dir);
+            if let Some(fixture) = user_words_fixture.filter(|p| p.is_file()) {
+                fs::copy(fixture, data_dir.join("user-words.json"))
+                    .expect("stage user-words.json fixture");
+            }
             let pipe = format!(r"\\.\pipe\llm_ime_replay_gate_{pid}_{nanos}");
             let requested_port = base_port + (pid as u16 % 400);
             let log_path = data_dir.join("backend.log");
             let stdout_file = File::create(&log_path).expect("create backend log");
             let stderr_file = stdout_file.try_clone().expect("clone backend log");
 
-            let child = Command::new(exe)
-                .env("LLM_IME_PIPE", &pipe)
+            let mut cmd = Command::new(exe);
+            cmd.env("LLM_IME_PIPE", &pipe)
                 .env("LLM_IME_PORT", requested_port.to_string())
                 .env("LLM_IME_DATA_DIR", &data_dir)
                 .env("LLM_IME_MODEL_PATH", model)
@@ -391,9 +470,11 @@ mod gate_proc {
                 .env("LLM_IME_DEVICE", device)
                 .env("LLM_IME_CTX", ctx)
                 .stdout(Stdio::from(stdout_file))
-                .stderr(Stdio::from(stderr_file))
-                .spawn()
-                .expect("spawn llm_ime_backend.exe");
+                .stderr(Stdio::from(stderr_file));
+            if let Some(s) = slots {
+                cmd.env("LLM_IME_SLOTS", s);
+            }
+            let child = cmd.spawn().expect("spawn llm_ime_backend.exe");
 
             let mut inst = Self {
                 port: requested_port,
@@ -471,19 +552,30 @@ fn real_model_replay_gate() {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "cpu".to_owned());
 
-        let cases_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let replay_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("backend-cpp")
             .join("test")
-            .join("replay")
-            .join("cases.tsv");
+            .join("replay");
+        let cases_path = replay_dir.join("cases.tsv");
+        let fixture_path = replay_dir.join("fixtures").join("user_words.json");
         let cases = load_replay_cases(&cases_path);
         assert!(!cases.is_empty(), "no replay cases loaded");
 
-        let backend = gate_proc::BackendInstance::spawn(&exe, &model, &assets, &device, "4096", 42100);
+        let backend = gate_proc::BackendInstance::spawn_with_options(
+            &exe,
+            &model,
+            &assets,
+            &device,
+            "4096",
+            Some("4"),
+            Some(&fixture_path),
+            42100,
+        );
         let mut positive = 0usize;
         let mut acc1 = 0usize;
         let mut hit5 = 0usize;
+        let mut positive_forbidden_fires = 0usize;
         let mut redline_cases = 0usize;
         let mut redline_fires = 0usize;
 
@@ -534,14 +626,18 @@ fn real_model_replay_gate() {
                     .map(|w| case.must_contain.iter().any(|m| m == w))
                     .unwrap_or(false);
                 let is_hit5 = case.must_contain.iter().any(|m| top5.contains(m));
+                let forbidden_fired = case.must_not_contain.iter().any(|m| top5.contains(m));
                 if is_acc1 {
                     acc1 += 1;
                 }
                 if is_hit5 {
                     hit5 += 1;
                 }
+                if forbidden_fired {
+                    positive_forbidden_fires += 1;
+                }
                 println!(
-                    "model {:<16} positive top5={top5:?} {}",
+                    "model {:<16} positive top5={top5:?} {}{}",
                     case.id,
                     if is_acc1 {
                         "ACC1"
@@ -549,7 +645,8 @@ fn real_model_replay_gate() {
                         "HIT5"
                     } else {
                         "MISS"
-                    }
+                    },
+                    if forbidden_fired { " [MUST_NOT_FIRE]" } else { "" }
                 );
             } else {
                 redline_cases += 1;
@@ -566,10 +663,14 @@ fn real_model_replay_gate() {
         }
 
         println!(
-            "SUMMARY model: positive={positive} acc1={acc1}/{positive} hit5={hit5}/{positive} redline_cases={redline_cases} redline_fires={redline_fires}/{redline_cases}"
+            "SUMMARY model: positive={positive} acc1={acc1}/{positive} hit5={hit5}/{positive} pos_forbidden_fires={positive_forbidden_fires} redline_cases={redline_cases} redline_fires={redline_fires}/{redline_cases}"
         );
         assert!(acc1 >= 16, "real-model replay acc1 below gate: {acc1}/17");
         assert_eq!(hit5, 17, "real-model replay hit5 below gate: {hit5}/17");
+        assert_eq!(
+            positive_forbidden_fires, 0,
+            "real-model positive must_not_contain fired: {positive_forbidden_fires}"
+        );
         assert_eq!(
             redline_fires, 0,
             "real-model replay redline fired: {redline_fires}/11"
@@ -677,6 +778,219 @@ fn real_model_chat_template_and_context_25pct_retention() {
         assert!(
             ctx_after < 1024 && ctx_after >= ctx_before,
             "expected trim to retain context within hysteresis bounds: before={ctx_before} after={ctx_after}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Windows real model, assets, and compiled llm_ime_backend.exe"]
+fn real_model_multislot_focus_and_mode_d_gate() {
+    assert!(
+        !llm_ime_be_core::BASE_PROMPT
+            .to_ascii_lowercase()
+            .contains("nvidia"),
+        "BASE_PROMPT must not contain overfitted nvidia example"
+    );
+
+    #[cfg(not(windows))]
+    {
+        eprintln!("skipping real_model_multislot_focus_and_mode_d_gate on non-Windows host");
+    }
+    #[cfg(windows)]
+    {
+        let model = env_path("LLM_IME_GATE_MODEL");
+        let assets = env_path("LLM_IME_GATE_ASSETS");
+        let exe = env_path("LLM_IME_GATE_BACKEND_EXE");
+        let device = std::env::var("LLM_IME_GATE_DEVICE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "cpu".to_owned());
+
+        let backend = gate_proc::BackendInstance::spawn_with_options(
+            &exe,
+            &model,
+            &assets,
+            &device,
+            "2048",
+            Some("4"),
+            None,
+            42300,
+        );
+
+        let settings_resp = gate_proc::http_json(backend.port, "GET", "/api/settings", "");
+        let slots = settings_resp["settings"]["contextSlots"]
+            .as_u64()
+            .unwrap_or(0);
+        assert_eq!(slots, 4, "expected 4 configured resident focus slots");
+
+        let commit_ctx = |sid: &str, text: &str| {
+            let body = serde_json::json!({
+                "sessionId": sid,
+                "text": text,
+                "new": true,
+                "learn": false
+            })
+            .to_string();
+            let _ = gate_proc::http_json(backend.port, "POST", "/api/ime/commit", &body);
+        };
+        let warmup_sid = |sid: &str| -> serde_json::Value {
+            let body = serde_json::json!({ "sessionId": sid }).to_string();
+            gate_proc::http_json(backend.port, "POST", "/api/ime/warmup", &body)
+        };
+        let query_cands = |sid: &str, keys: &str| -> Vec<(String, Option<f64>)> {
+            let body = serde_json::json!({ "sessionId": sid, "keys": keys }).to_string();
+            let resp = gate_proc::http_json(backend.port, "POST", "/api/ime/candidates", &body);
+            resp["candidates"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .take(5)
+                        .filter_map(|item| {
+                            let w = item.get("word")?.as_str()?.to_owned();
+                            let mp = item.get("modelProb").and_then(|v| v.as_f64());
+                            Some((w, mp))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let read_ctx_text = || -> (String, String) {
+            let snap = gate_proc::http_json(backend.port, "GET", "/api/context", "");
+            let sid = snap["sessionId"].as_str().unwrap_or("").to_owned();
+            let text: String = snap["context"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.get("t").and_then(|t| t.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (sid, text)
+        };
+
+        // 1. Populate 3 resident focus slots (`tsf-focus-math`, `tsf-focus-meeting`, `tsf-focus-en`).
+        commit_ctx("tsf-focus-math", "论文严格推导了质能方程的数学");
+        commit_ctx("tsf-focus-meeting", "经过三轮磋商双方终于达成了广泛");
+        commit_ctx("tsf-focus-en", "clear the ");
+
+        // Switch back to resident `tsf-focus-math` -> 0ms resident slot hit (`restoredFromSnapshot=true`).
+        let sw_math = warmup_sid("tsf-focus-math");
+        assert_eq!(sw_math["activated"].as_bool(), Some(true));
+        assert_eq!(sw_math["restoredFromSnapshot"].as_bool(), Some(true));
+        let took_math_ms = sw_math["tookMs"].as_f64().unwrap_or(999.0);
+        println!("resident switch -> tsf-focus-math tookMs={took_math_ms:.3}ms");
+        assert!(
+            took_math_ms < 10.0,
+            "resident slot switch should be near-0ms without KV deserialization, took {took_math_ms:.3}ms"
+        );
+        let (active_sid, math_ctx) = read_ctx_text();
+        assert_eq!(active_sid, "tsf-focus-math");
+        assert!(math_ctx.contains("质能方程"), "math slot lost its context: {math_ctx}");
+        assert!(
+            !math_ctx.contains("三轮磋商") && !math_ctx.contains("clear the"),
+            "cross-slot KV context bleed into math slot: {math_ctx}"
+        );
+        let math_cands = query_cands("tsf-focus-math", "gongshi");
+        println!("tsf-focus-math gongshi top5={math_cands:?}");
+        assert!(
+            math_cands.iter().any(|(w, mp)| w == "公式" && mp.is_some()),
+            "expected scored 公式 in math focus session: {math_cands:?}"
+        );
+
+        // Switch to resident `tsf-focus-en` -> English boundary context preserved independently.
+        let sw_en = warmup_sid("tsf-focus-en");
+        assert_eq!(sw_en["restoredFromSnapshot"].as_bool(), Some(true));
+        let en_cands = query_cands("tsf-focus-en", "cache");
+        println!("tsf-focus-en cache top5={en_cands:?}");
+        assert_eq!(
+            en_cands.first().map(|(w, _)| w.as_str()),
+            Some("cache"),
+            "English tail context must promote cache to top-1 in tsf-focus-en: {en_cands:?}"
+        );
+
+        // 2. Overflow 4 resident slots (`default` + 3 focus + 2 extra = 6 sessions) to exercise LRU
+        // slot eviction into the cold snapshot cache and clean restore back into a resident slot.
+        commit_ctx("tsf-focus-extra-1", "第一份额外后台窗口上下文");
+        commit_ctx("tsf-focus-extra-2", "第二份额外后台窗口上下文");
+        let sw_meeting = warmup_sid("tsf-focus-meeting");
+        assert_eq!(
+            sw_meeting["restoredFromSnapshot"].as_bool(),
+            Some(true),
+            "evicted/resident session must restore cleanly from snapshot: {sw_meeting}"
+        );
+        let (active_meeting, meeting_ctx) = read_ctx_text();
+        assert_eq!(active_meeting, "tsf-focus-meeting");
+        assert!(
+            meeting_ctx.contains("达成了广泛") && !meeting_ctx.contains("额外后台"),
+            "restored meeting session context mismatch: {meeting_ctx}"
+        );
+
+        // 3. Mode D verification: multi-seg rescoring, incremental SpeculativeTrieCache reuse
+        // without mutating resident slot token count, and full-string mixed trailing-EN scoring.
+        let reset_body = serde_json::json!({ "sessionId": "mode-d-gate" }).to_string();
+        let _ = gate_proc::http_json(backend.port, "POST", "/api/ime/reset", &reset_body);
+        let tokens_before = gate_proc::http_json(backend.port, "GET", "/api/status", "")
+            ["contextTokenCount"]
+            .as_u64()
+            .unwrap_or(0);
+
+        let multi_seg = query_cands("mode-d-gate", "muqianganjue");
+        println!("mode-d muqianganjue top5={multi_seg:?}");
+        assert_eq!(
+            multi_seg.first().map(|(w, _)| w.as_str()),
+            Some("目前感觉"),
+            "multi-seg Mode D should rank 目前感觉 at top-1: {multi_seg:?}"
+        );
+        assert!(
+            multi_seg.first().and_then(|(_, mp)| *mp).unwrap_or(0.0) > 0.0,
+            "expected Mode D joint modelProb > 0 on 目前感觉: {multi_seg:?}"
+        );
+
+        for step_keys in [
+            "jintian",
+            "jintiantian",
+            "jintiantianqi",
+            "jintiantianqihen",
+            "jintiantianqihenhao",
+        ] {
+            let step_cands = query_cands("mode-d-gate", step_keys);
+            assert!(!step_cands.is_empty(), "empty candidates on {step_keys}");
+            if step_keys == "jintiantianqihenhao" {
+                println!("mode-d incremental jintiantianqihenhao top5={step_cands:?}");
+                assert_eq!(
+                    step_cands.first().map(|(w, _)| w.as_str()),
+                    Some("今天天气很好")
+                );
+                assert!(
+                    step_cands.first().and_then(|(_, mp)| *mp).unwrap_or(0.0) > 0.0,
+                    "expected Mode D modelProb on incremental sentence: {step_cands:?}"
+                );
+            }
+        }
+
+        let mixed_flagship = query_cands("mode-d-gate", "renleigpushejidejixianbuzainvidia");
+        println!("mode-d flagship mixed top5={mixed_flagship:?}");
+        let top_mixed = mixed_flagship.first().expect("non-empty mixed flagship");
+        assert!(
+            (top_mixed.0 == "人类gpu设计的极限不在nvidia"
+                || top_mixed.0 == "人类gpu设计的极限不再nvidia")
+                && top_mixed.1.unwrap_or(0.0) > 0.0,
+            "Mode D must attach joint modelProb > 0 to full trailing-EN multi-run mixed sentence: {mixed_flagship:?}"
+        );
+        if model.to_string_lossy().contains("MNN-Pocket") {
+            assert_eq!(
+                top_mixed.0, "人类gpu设计的极限不在nvidia",
+                "MNN-Pocket Mode D must rank 人类gpu设计的极限不在nvidia at top-1 without prompt overfitting: {mixed_flagship:?}"
+            );
+        }
+
+        let tokens_after = gate_proc::http_json(backend.port, "GET", "/api/status", "")
+            ["contextTokenCount"]
+            .as_u64()
+            .unwrap_or(0);
+        assert_eq!(
+            tokens_before, tokens_after,
+            "speculative Mode D queries must never mutate resident slot token count ({tokens_before} != {tokens_after})"
         );
     }
 }

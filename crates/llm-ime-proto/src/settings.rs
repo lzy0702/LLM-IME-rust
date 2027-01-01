@@ -271,7 +271,7 @@ impl Default for BackendSettings {
             device: DevicePreference::Auto,
             model: String::new(),
             context_size: 4096,
-            context_slots: 1,
+            context_slots: 4,
         }
     }
 }
@@ -547,10 +547,7 @@ impl BackendSettingsPatch {
 
         if let Some(val) = obj.get("contextSlots") {
             let n = strict_int_in_range(val, 1, 8, "contextSlots 必须是 1–8 的整数")?;
-            if n != 1 {
-                return Err("contextSlots 当前固定为 1：引擎为单序列实现，多槽暂不生效".to_string());
-            }
-            patch.context_slots = Some(1);
+            patch.context_slots = Some(n as u8);
         }
 
         if let Some(val) = obj.get("device") {

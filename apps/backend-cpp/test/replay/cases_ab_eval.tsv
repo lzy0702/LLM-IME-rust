@@ -1,0 +1,126 @@
+# Phase B Offline A/B Contrastive & Calibration Evaluation Suite (TSV, UTF-8).
+# Backward-compatible with 8-column `cases.tsv` parsers (columns 1..8) plus 3 extended A/B columns (9..11):
+#   1:id  2:keys  3:context  4:must_contain  5:must_not_contain  6:category  7:anti_corruption  8:profile  9:slice  10:gold_top1  11:foil_word
+# Slices (6 orthogonal dimensions):
+#   - homo_ctx_pair : 20 contrastive minimal pairs (40 cases) — same `keys`, opposite contexts, flips gold_top1 <-> foil_word
+#   - homo_null     : zero-context (`-`) unconditioned prior sanity guards (catches prompt-bias regressions)
+#   - mixed_en_cn   : mixed EN/CN code-switching, trailing-English causal disambiguation, and 565 full-pinyin English boundary cases
+#   - domain_tech   : technical / Rust / systems / AI collocations where everyday unigrams lose to domain context
+#   - user_lex_ab   : user lexicon OOV positive recall & poisoned-lexicon (`fixtures/user_words.json`) anti-corruption redlines
+#   - long_ctx_trim : long-context (>300 chars) post-trim homophone steering probes
+
+# === Slice 1: homo_ctx_pair (40 cases = 20 minimal pairs) ===
+pair-01a	buzai	系统性能瓶颈在内存带宽而	不在	-	positive	false	default	homo_ctx_pair	不在	不再
+pair-01b	buzai	修复该并发漏洞后服务崩溃已	不再	-	positive	false	default	homo_ctx_pair	不再	不在
+pair-02a	gongshi	论文严格推导了质能方程的数学	公式	-	positive	false	default	homo_ctx_pair	公式	共识
+pair-02b	gongshi	经过三轮磋商双方终于达成了广泛	共识	-	positive	false	default	homo_ctx_pair	共识	公式
+pair-03a	fanying	不少用户向客服团队发邮件	反映	-	positive	false	default	homo_ctx_pair	反映	反应
+pair-03b	fanying	加入催化剂后试管内发生了剧烈化学	反应	-	positive	false	default	homo_ctx_pair	反应	反映
+pair-04a	quanli	宪法明确保障每位公民受教育的基本	权利	-	positive	false	default	homo_ctx_pair	权利	权力
+pair-04b	quanli	制度设计必须把行政审批的公	权力	-	positive	false	default	homo_ctx_pair	权力	权利
+pair-05a	bixu	提交合并请求前所有单元测试	必须	-	positive	false	default	homo_ctx_pair	必须	必需
+pair-05b	bixu	干净的饮用水和帐篷是高原徒步的生存	必需	-	positive	false	default	homo_ctx_pair	必需	必须
+pair-06a	denglu	请输入双因素验证码以完成账号	登录	-	positive	false	default	homo_ctx_pair	登录	登陆
+pair-06b	denglu	气象台预计超强台风将于今晚在沿海	登陆	-	positive	false	default	homo_ctx_pair	登陆	登录
+pair-07a	zhiyi	评审专家对实验样本的独立性提出了	质疑	-	positive	false	default	homo_ctx_pair	质疑	致意
+pair-07b	zhiyi	演出结束后指挥家转身向全场观众鞠躬	致意	-	positive	false	default	homo_ctx_pair	致意	质疑
+pair-08a	yiyi	这项基础研究对端侧推理具有深远的理论	意义	-	positive	false	default	homo_ctx_pair	意义	异议
+pair-08b	yiyi	如对仲裁结果无任何	异议	-	positive	false	default	homo_ctx_pair	异议	意义
+pair-09a	xingshi	当前国际大宗商品市场的宏观经济	形势	-	positive	false	default	homo_ctx_pair	形势	形式
+pair-09b	xingshi	数据序列化支持二进制与文本两种表现	形式	-	positive	false	default	homo_ctx_pair	形式	形势
+pair-10a	shishi	新版安全合规条例将于下月一日起正式	实施	-	positive	false	default	homo_ctx_pair	实施	事实
+pair-10b	shishi	日志记录与监控抓包已经还原了客观	事实	-	positive	false	default	homo_ctx_pair	事实	实施
+pair-11a	zhongzhi	因上游断供双方决定提前解除合同并	终止	-	positive	false	default	homo_ctx_pair	终止	中止
+pair-11b	zhongzhi	裁判因暴雨积水吹哨宣布比赛暂时	中止	-	positive	false	default	homo_ctx_pair	中止	终止
+pair-12a	yingxiang	噪声干扰对微弱信号采样精度产生了显著	影响	-	positive	false	default	homo_ctx_pair	影响	影像
+pair-12b	yingxiang	核磁共振扫描生成了高分辨率的三维医学	影像	-	positive	false	default	homo_ctx_pair	影像	影响
+pair-13a	zhiding	技术委员会共同起草并表决通过了行业标准	制定	-	positive	false	default	homo_ctx_pair	制定	指定
+pair-13b	zhiding	请将生成的动态链接库复制到配置文件的	指定	-	positive	false	default	homo_ctx_pair	指定	制定
+pair-14a	jiancha	静态分析工具在编译期自动完成内存越界	检查	-	positive	false	default	homo_ctx_pair	检查	检察
+pair-14b	jiancha	公诉机关依法向人民法院提起公诉并履行	检察	-	positive	false	default	homo_ctx_pair	检察	检查
+pair-15a	yuedu	请在签署开源贡献者协议前仔细	阅读	-	positive	false	default	homo_ctx_pair	阅读	月度
+pair-15b	yuedu	财务部门在每月初汇总上一期的经营与	月度	-	positive	false	default	homo_ctx_pair	月度	阅读
+pair-16a	baohan	该响应头字段的字节载荷中已经	包含	-	positive	false	default	homo_ctx_pair	包含	包涵
+pair-16b	baohan	初次登门拜访若有招待不周之处敬请多多	包涵	-	positive	false	default	homo_ctx_pair	包涵	包含
+pair-17a	fangan	架构师针对多槽位上下文管理拿出了两套技术	方案	-	positive	false	default	homo_ctx_pair	方案	反感
+pair-17b	fangan	频繁弹出的强制广告让普通用户感到十分	反感	-	positive	false	default	homo_ctx_pair	反感	方案
+pair-18a	qianzai	代码审计提前排查出了死锁与悬垂指针等	潜在	-	positive	false	default	homo_ctx_pair	潜在	钱在
+pair-18b	qianzai	只要留得青山在就不怕没柴烧更不必担心	钱在	-	positive	false	default	homo_ctx_pair	钱在	潜在
+pair-19a	jianyi	评审报告针对尾延迟尖峰给出了三条具体优化	建议	-	positive	false	default	homo_ctx_pair	建议	简易
+pair-19b	jianyi	施工队在临时营地旁快速搭建了一座	简易	-	positive	false	default	homo_ctx_pair	简易	建议
+pair-20a	yuanli	深入理解注意力机制与键值缓存的底层数学	原理	元理	positive	false	default	homo_ctx_pair	原理	园里
+pair-20b	yuanli	春天到了植物园的牡丹花开满了整个果	园里	元理	positive	false	default	homo_ctx_pair	园里	原理
+
+# === Slice 2: homo_null (16 zero-context prior sanity guards) ===
+null-01	buzai	-	不再	-	positive	false	default	homo_null	不再	不在
+null-02	xianzai	-	现在	限在	positive	false	default	homo_null	现在	限在
+null-03	fanye	-	翻页	凡夜	positive	false	default	homo_null	翻页	凡夜
+null-04	mingling	-	命令	命灵	positive	false	default	homo_null	命令	命灵
+null-05	zhengzhi	-	政治	-	positive	false	default	homo_null	政治	整治
+null-06	fangan	-	方案	-	positive	false	default	homo_null	方案	反感
+null-07	yinyue	-	音乐	音月	positive	false	default	homo_null	音乐	音月
+null-08	xianlu	-	线路	-	positive	false	default	homo_null	线路	西安路
+null-09	jijie	-	季节	-	positive	false	default	homo_null	季节	集结
+null-10	muqianganjue	-	目前感觉	-	positive	false	default	homo_null	目前感觉	幕墙按脚
+null-11	rengongzhineng	-	人工智能	-	positive	false	default	homo_null	人工智能	人工只能
+null-12	jintiantianqihenhao	-	今天天气很好	-	positive	false	default	homo_null	今天天气很好	今天天汽很好
+null-13	pingguo	-	苹果	-	positive	false	fuzzy	homo_null	苹果	平果
+null-14	zirjma	-	自然码	-	positive	false	shuangpin	homo_null	自然码	自然吗
+null-15	bj	-	北京	-	positive	false	default	homo_null	北京	背景
+null-16	women	-	我们	-	positive	false	default	homo_null	我们	women
+
+# === Slice 3: mixed_en_cn (16 code-switching, trailing-EN & full-pinyin EN boundary cases) ===
+mix-01	renleigpushejidejixianbuzainvidia	-	人类gpu设计的极限不在nvidia	-	positive	false	default	mixed_en_cn	人类gpu设计的极限不在nvidia	人类gpu设计的极限不再nvidia
+mix-02	powershellmingling	在	powershell命令	-	positive	false	default	mixed_en_cn	powershell命令	powershell命灵
+mix-03	powershell	打开	powershell	-	positive	false	default	mixed_en_cn	powershell	power
+mix-04	typescriptkaifa	使用	typescript开发	-	positive	false	default	mixed_en_cn	typescript开发	typescript凯发
+mix-05	fanyegpu	测试	翻页gpu	凡夜gpu	positive	false	default	mixed_en_cn	翻页gpu	凡夜gpu
+mix-06	buzai	the bottleneck of vulkan inference is in memory bandwidth, so it is 	不在	-	positive	false	default	mixed_en_cn	不在	不再
+mix-07	buzai	I promise I will fix the bug and 	不再	-	positive	false	default	mixed_en_cn	不再	不在
+mix-08	cache	clear the 	cache	-	positive	false	default	mixed_en_cn	cache	擦车
+mix-09	api	using the 	api	-	positive	false	default	mixed_en_cn	api	阿皮
+mix-10	open	click the 	open	-	positive	false	default	mixed_en_cn	open	哦喷
+mix-11	name	enter my 	name	-	positive	false	default	mixed_en_cn	name	那么
+mix-12	women	hello 	women	-	positive	false	default	mixed_en_cn	women	我们
+mix-13	women	今天天气很好，	我们	-	positive	false	default	mixed_en_cn	我们	women
+mix-14	time	check the 	time	-	positive	false	default	mixed_en_cn	time	体么
+mix-15	page	next 	page	-	positive	false	default	mixed_en_cn	page	爬格
+mix-16	macos	支持 macos	macos	-	redline	true	default	mixed_en_cn	macos	吗从
+
+# === Slice 4: domain_tech (14 systems / Rust / LLM inference collocations) ===
+tech-01	lianghua	低比特权重量化与激活	量化	亮化	positive	false	default	domain_tech	量化	亮化
+tech-02	huancun	多序列共享前缀键值	缓存	换存	positive	false	default	domain_tech	缓存	换存
+tech-03	duiqi	结构体字段按八字节内存边界	对齐	对棋	positive	false	default	domain_tech	对齐	对棋
+tech-04	quxiao	命名管道收到新按键后触发协作式异步	取消	取笑	positive	false	default	domain_tech	取消	取笑
+tech-05	xiancheng	后台持久化工作	线程	现成	positive	false	default	domain_tech	线程	现成
+tech-06	yanchi	端到端尾	延迟	言辞	positive	false	default	domain_tech	延迟	言辞
+tech-07	suoyin	构建词表首音节倒排	索引	缩影	positive	false	default	domain_tech	索引	缩影
+tech-08	tuntu	批处理矩阵乘法的显存带宽与推理	吞吐	吞土	positive	false	default	domain_tech	吞吐	吞土
+tech-09	sisuo	严格遵守互斥锁加锁顺序以防止并发	死锁	思索	positive	false	default	domain_tech	死锁	思索
+tech-10	jubing	关闭操作系统文件与命名管道	句柄	-	positive	false	default	domain_tech	句柄	剧病
+tech-11	fenci	字节级子词词表与拼音音节格动态规划	分词	分次	positive	false	default	domain_tech	分词	分次
+tech-12	huitui	解码异常或取消时自动擦除尾部状态并原子	回退	灰退	positive	false	default	domain_tech	回退	灰退
+tech-13	yure	焦点切换至新输入框时立即触发会话快照	预热	余热	positive	false	default	domain_tech	预热	余热
+tech-14	jiedian	前缀树内部共享	节点	姐店	positive	false	default	domain_tech	节点	姐店
+
+# === Slice 5: user_lex_ab (12 anti-corruption redlines under poisoned `fixtures/user_words.json`) ===
+ulexi-01	yinggai	-	应该	因该	redline	true	default	user_lex_ab	应该	因该
+ulexi-02	yinhang	-	银行	引行	redline	true	default	user_lex_ab	银行	引行
+ulexi-03	liangsangexiaoshi	-	两三个小时	梁三个小时	redline	true	default	user_lex_ab	两三个小时	梁三个小时
+ulexi-04	diyixingyuanli	-	第一性原理	第一性元理	redline	true	default	user_lex_ab	第一性原理	第一性元理
+ulexi-05	sanyanliangyu	-	三言两语	三颜两语	redline	true	default	user_lex_ab	三言两语	三颜两语
+ulexi-06	shifenmanyi	-	十分满意	十份满意	redline	true	default	user_lex_ab	十分满意	十份满意
+ulexi-07	yinwei	-	因为	因威	redline	true	fuzzy	user_lex_ab	因为	因威
+ulexi-08	anquan	-	安全	昂全	redline	true	fuzzy	user_lex_ab	安全	昂全
+ulexi-09	wsm	-	为什么	万维码	redline	true	default	user_lex_ab	为什么	万维码
+ulexi-10	zhongguorengongzhineng	-	中国人工智能	中国人工只能	redline	true	default	user_lex_ab	中国人工智能	中国人工只能
+ulexi-11	yinyue	周末在音乐厅欣赏交响	音乐	音月	redline	true	default	user_lex_ab	音乐	音月
+ulexi-12	yuanli	物理学最基本的守恒	原理	元理	redline	true	default	user_lex_ab	原理	元理
+
+# === Slice 6: long_ctx_trim (6 post-trim long-context homophone retention probes) ===
+trim-01a	gongshi	在端侧输入法系统的长期演进过程中我们先后对比了纯规则词典动态规划与大语言模型上下文重打分两套技术路线并记录了多设备下的延迟吞吐和能耗曲线经过详尽的数据核对与理论验证最终在数学上给出了统一的联合对数概率评分	公式	-	positive	false	default	long_ctx_trim	公式	共识
+trim-01b	gongshi	在端侧输入法系统的长期演进过程中我们先后对比了纯规则词典动态规划与大语言模型上下文重打分两套技术路线并记录了多设备下的延迟吞吐和能耗曲线经过详尽的数据核对与全组讨论架构评审委员会最终在演进方向上达成了清晰的	共识	-	positive	false	default	long_ctx_trim	共识	公式
+trim-02a	buzai	当上下文长度逼近窗口百分之九十的触发阈值时引擎会保留完整的系统提示词前缀以及最近提交的用户文本尾段从而避免在随后的每一次提交时都反复触发重算可见真正影响稳态延迟的关键因素已经	不在	-	positive	false	default	long_ctx_trim	不在	不再
+trim-02b	buzai	当上下文长度逼近窗口百分之九十的触发阈值时引擎会保留完整的系统提示词前缀以及最近提交的用户文本尾段从而留出充足的滞回余量因此在随后几百个字的正常连续输入过程中上下文截断重算将	不再	-	positive	false	default	long_ctx_trim	不再	不在
+trim-03a	fanying	我们在隔离的临时数据目录中复现了多窗口快速切换与连续退格重输的极端压测场景并将采集到的尾延迟分位数和内存波动原原本本地向维护团队进行了如实	反映	-	positive	false	default	long_ctx_trim	反映	反应
+trim-03b	fanying	我们在隔离的临时数据目录中复现了多窗口快速切换与连续退格重输的极端压测场景观察到未命中缓存的冷启动请求与命中前缀树缓存的增量请求在耗时上呈现出截然不同的	反应	-	positive	false	default	long_ctx_trim	反应	反映
