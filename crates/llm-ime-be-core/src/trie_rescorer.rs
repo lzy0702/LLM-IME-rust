@@ -426,23 +426,42 @@ pub fn gather_pure_proposals(
         let consumed: usize = seg.groups.iter().map(|g| g[0].key.len()).sum();
 
         let mut lattice_sets: SyllableLattice = Vec::with_capacity(seg.groups.len());
+        let mut penalty_maps: Vec<HashMap<String, f64>> = Vec::with_capacity(seg.groups.len());
         let mut has_alt = false;
+        let mut has_penalty = false;
         for group in &seg.groups {
             let mut set = IndexSet::new();
+            let mut exact_inds: HashSet<&str> = HashSet::new();
+            for item in group {
+                if !item.ind.is_empty() && !item.fuzzy {
+                    exact_inds.insert(item.ind.as_str());
+                }
+            }
+            let mut pmap = HashMap::new();
             for item in group {
                 if !item.ind.is_empty() {
                     set.insert(item.ind.clone());
+                    if item.fuzzy && !exact_inds.contains(item.ind.as_str()) {
+                        pmap.insert(item.ind.clone(), crate::dict::FUZZY_SYLLABLE_COST_PENALTY);
+                        has_penalty = true;
+                    }
                 }
             }
             if set.len() > 1 {
                 has_alt = true;
             }
             lattice_sets.push(set);
+            penalty_maps.push(pmap);
         }
         let lattice = if has_alt { Some(&lattice_sets) } else { None };
+        let penalties = if has_penalty {
+            Some(penalty_maps.as_slice())
+        } else {
+            None
+        };
 
         // 1. K-best whole-sentence paths across this segmentation (and lattice when jianpin/fuzzy).
-        for path in dict.segment_sentence_k(&base_syll, 4, lattice, lexicon) {
+        for path in dict.segment_sentence_k_weighted(&base_syll, 4, lattice, penalties, lexicon) {
             record_proposal(
                 &mut by_word,
                 RescoreProposal {
@@ -457,8 +476,18 @@ pub fn gather_pure_proposals(
         }
 
         // 2. Top-16 full-coverage lattice / homophone words.
-        for entry in dict.lookup_words(&base_syll, 16, lattice, lexicon) {
+        for entry in dict.lookup_words_weighted(&base_syll, 16, lattice, penalties, lexicon) {
             if entry.syllables.len() == seg.groups.len() {
+                let fuzzy_penalty: f64 = penalties
+                    .map(|p| {
+                        entry
+                            .syllables
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, syl)| p.get(idx).and_then(|m| m.get(syl)).copied().unwrap_or(0.0))
+                            .sum()
+                    })
+                    .unwrap_or(0.0);
                 record_proposal(
                     &mut by_word,
                     RescoreProposal {
@@ -466,7 +495,8 @@ pub fn gather_pure_proposals(
                         syllables: entry.syllables,
                         preedit: preedit.clone(),
                         consumed_keys: consumed,
-                        dict_cost: entry.cost - UserLexicon::overlay_delta(lexicon, &entry.word),
+                        dict_cost: entry.cost + fuzzy_penalty
+                            - UserLexicon::overlay_delta(lexicon, &entry.word),
                         from_static_dict: true,
                     },
                 );

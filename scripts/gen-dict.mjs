@@ -76,6 +76,50 @@ for (const line of readFileSync(path.join(dictDir, "word_freq.tsv"), "utf-8").sp
 	if (word && Number.isFinite(freq) && freq > 0) wordFreq.set(word.trim(), freq);
 }
 
+// 8105.dict.yaml 分读音权重：用于按比例缩放多音字不同读音的单字语料词频。
+// 主读音保持 word_freq.tsv 原值；次读音按 round(freq * (w / maxW)) 缩放（最低 1）；
+// 字在 8105 中存在但该读音未收录时（如 属 zhu、助 chu、不 fou、说 yue），降权为 1。
+const py8105Path = fileURLToPath(new URL("../apps/server/assets/pinyin/8105.dict.yaml", import.meta.url));
+const py8105Weights = new Map();
+const py8105Max = new Map();
+for (const rawLine of readFileSync(py8105Path, "utf-8").split("\n")) {
+	const line = rawLine.trim();
+	if (!line || line.startsWith("#")) continue;
+	const parts = line.split("\t");
+	if (parts.length < 2) continue;
+	const ch = parts[0].trim();
+	const py = norm(parts[1].trim());
+	if ([...ch].length !== 1 || !isPy(py)) continue;
+	const parsed = parts.length >= 3 ? Number(parts[2].trim()) : 0;
+	const weight = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+	let readingMap = py8105Weights.get(ch);
+	if (!readingMap) {
+		readingMap = new Map();
+		py8105Weights.set(ch, readingMap);
+	}
+	const prev = readingMap.get(py) ?? 0;
+	if (!readingMap.has(py) || weight > prev) {
+		readingMap.set(py, weight);
+	}
+	const prevMax = py8105Max.get(ch) ?? 0;
+	if (weight > prevMax) {
+		py8105Max.set(ch, weight);
+	}
+}
+
+const singleCharFreq = (ch, py) => {
+	const baseFreq = wordFreq.get(ch) ?? 0;
+	if (baseFreq <= 0) return 0;
+	const readingMap = py8105Weights.get(ch);
+	if (!readingMap) return baseFreq;
+	if (!readingMap.has(py)) return 1;
+	const maxW = py8105Max.get(ch) ?? 0;
+	if (maxW <= 0) return baseFreq;
+	const w = readingMap.get(py) ?? 0;
+	if (w >= maxW) return baseFreq;
+	return Math.max(1, Math.round(baseFreq * (w / maxW)));
+};
+
 const rows = [];
 const cpLen = (s) => [...s].length; // 按码点计长：astral 字（代理对）算 1 个字，真正区分单字与词
 // 多字词（≥2 码点）：第三列写语料词频。整句 DP 用 -log10(词频) 做代价，
@@ -90,7 +134,7 @@ for (const w of words) {
 	nWords++;
 }
 
-// 单字：按字频排序（输入历史单字加权），同音同权重时 DP 取文件序靠前者，常用字优先。
+// 单字：按字频排序（输入历史单字加权），多音字按 8105.dict.yaml 分读音比例缩放权重。
 const msSingles = new Set(words.filter((w) => cpLen(w) === 1));
 const chars = [];
 for (let cp = 0x4e00; cp <= 0x9fff; cp++) {
@@ -112,14 +156,14 @@ for (const w of msSingles) {
 chars.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
 let nChars = 0;
 for (const [, , ch, readings] of chars) {
-	for (const py of new Set(readings)) rows.push(`${ch}\t${py}\t${wordFreq.get(ch) ?? 0}`);
+	for (const py of new Set(readings)) rows.push(`${ch}\t${py}\t${singleCharFreq(ch, py)}`);
 	nChars++;
 }
 
 const header = [
 	"# llm-ime static dictionary — Microsoft Pinyin user dict (UDL+IH) + system lex (AP general, DM/HAP professional) + pinyin-pro",
 	"# columns: word <TAB> pinyin (space-separated syllables, v convention: ü->v) <TAB> corpus frequency (0 = unknown)",
-	"# frequency: apps/server/assets/dict/word_freq.tsv (webdict CC BY-SA 3.0 + jieba MIT)",
+	"# frequency: apps/server/assets/dict/word_freq.tsv (webdict CC BY-SA 3.0 + jieba MIT) + 8105.dict.yaml per-reading polyphone scaling",
 	"# the runtime segments with a unigram cost model, see apps/server/runtime/dict.ts",
 	"# regenerate: node scripts/extract-ms-dict.mjs && node scripts/extract-ms-lex.mjs && node scripts/gen-dict.mjs",
 ];

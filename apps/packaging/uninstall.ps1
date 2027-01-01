@@ -113,6 +113,31 @@ if ($allUsers -and -not (Test-LlmImeAdministrator)) {
   }
 }
 
+function Get-LlmImeRunRegistryPath {
+  if ($global:LlmImeRunRegistryPath) { return $global:LlmImeRunRegistryPath }
+  if ($global:LlmImeRunOncePath) {
+    return (Join-Path (Split-Path $global:LlmImeRunOncePath -Parent) "Run")
+  }
+  return "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
+}
+
+function Remove-LlmImeBackendStartupEntry([string]$InstallDir) {
+  $runKey = Get-LlmImeRunRegistryPath
+  if (-not (Test-Path -LiteralPath $runKey -PathType Container)) { return }
+  $item = Get-ItemProperty -LiteralPath $runKey -Name "llm-ime-backend" -ErrorAction SilentlyContinue
+  if (-not $item) { return }
+  $runValue = [string]$item."llm-ime-backend"
+  if (-not $runValue) { return }
+  $normValue = $runValue.Replace("/", "\")
+  $normTarget = ([IO.Path]::GetFullPath($InstallDir)).Replace("/", "\").TrimEnd("\")
+  if ($normValue.IndexOf($normTarget, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    Remove-ItemProperty -Path $runKey -Name "llm-ime-backend" -ErrorAction SilentlyContinue
+    Write-Host "Removed HKCU Run startup entry 'llm-ime-backend'."
+  } else {
+    Write-Warning "Keeping HKCU Run startup entry 'llm-ime-backend' because it points elsewhere: $runValue"
+  }
+}
+
 # Idempotent: everything already gone (and nothing to clean) means success, not an error.
 $runOnceValue = Get-LlmImeRunOnceCleanup $allUsers
 $uninstallEntryPath = Get-LlmImeUninstallRegistryPath $allUsers
@@ -122,6 +147,7 @@ $already = (-not (Test-Path -LiteralPath $targetRoot -PathType Container)) -and
   (-not $runOnceValue) -and
   (-not (Test-Path -LiteralPath $uninstallEntryPath -PathType Container))
 if ($already) {
+  Remove-LlmImeBackendStartupEntry $targetRoot
   if ($RemoveUserData -and (Test-Path -LiteralPath $dataDir -PathType Container)) {
     Remove-Item -LiteralPath $dataDir -Recurse -Force
     Write-Host "LLM IME was already removed; user data was removed as requested."
@@ -156,6 +182,7 @@ if (Test-Path -LiteralPath $uninstallEntryPath -PathType Container) {
   }
 }
 Remove-LlmImeBackendLaunchConfig
+Remove-LlmImeBackendStartupEntry $targetRoot
 # Marker guard: a wrong -InstallDir must not recursively delete an arbitrary directory.
 $marker = (Test-Path -LiteralPath (Get-LlmImeInstallStatePath $targetRoot) -PathType Leaf) -or
   ((Test-Path -LiteralPath $dllTarget -PathType Leaf) -and (Test-Path -LiteralPath $exeTarget -PathType Leaf))

@@ -116,7 +116,8 @@ fn retarget_session_pipe(pipe: String, session_id: u32) -> String {
 
 fn retarget_session_data_directory(directory: String, session_id: u32) -> String {
     const MARKER: &str = r"\llm-ime\sessions\";
-    let lowered = directory.to_ascii_lowercase();
+    let normalized = directory.replace('/', "\\");
+    let lowered = normalized.to_ascii_lowercase();
     let Some(pos) = lowered.rfind(MARKER) else {
         return directory;
     };
@@ -124,7 +125,7 @@ fn retarget_session_data_directory(directory: String, session_id: u32) -> String
     if !all_ascii_digits(&lowered[leaf..]) {
         return directory;
     }
-    format!("{}{session_id}", &directory[..leaf])
+    format!("{}{session_id}", &normalized[..leaf])
 }
 
 fn is_valid_web_url(url: &str) -> bool {
@@ -237,6 +238,21 @@ mod tests {
             "C:\\Users\\u\\AppData\\Local\\llm-ime\\sessions\\7"
         );
         assert_eq!(cfg.pipe_path, "\\\\.\\pipe\\llm_ime_s7");
+    }
+
+    #[test]
+    fn parse_and_retarget_normalizes_forward_slashes_in_session_dir() {
+        let contents = "C:\\app\\start-backend-hidden.vbs\n\
+                        C:\\app\\backend\n\
+                        # llm-ime-installer\n\
+                        C:\\Users\\alice\\AppData\\Local\\llm-ime/sessions/2\n\
+                        \\\\.\\pipe\\llm_ime_s2\n";
+        let cfg = BackendLaunchConfig::parse_and_retarget(contents, Some(1)).unwrap();
+        assert_eq!(
+            cfg.data_directory,
+            "C:\\Users\\alice\\AppData\\Local\\llm-ime\\sessions\\1"
+        );
+        assert_eq!(cfg.pipe_path, "\\\\.\\pipe\\llm_ime_s1");
     }
 
     #[test]

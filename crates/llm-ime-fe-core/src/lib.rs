@@ -39,8 +39,9 @@ pub use language_bar::{
     build_language_bar_tooltip, conversion_mode_for_ascii,
 };
 pub use launch::{
-    BACKEND_IMAGE_NAME, LaunchAction, LaunchProbeInput, decide_launch_action,
-    is_backend_image_name,
+    BACKEND_IMAGE_NAME, LAUNCH_COOLDOWN_FILENAME, LaunchAction, LaunchProbeInput,
+    decide_launch_action, is_backend_image_name, is_launch_cooldown_active,
+    parse_launch_cooldown_ms,
 };
 pub use llm_ime_proto::{CharsetMode, FrontendSettings, PunctStyle};
 pub use shift_tracker::track_shift_combo;

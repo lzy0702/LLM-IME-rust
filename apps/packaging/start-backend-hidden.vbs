@@ -22,9 +22,19 @@ If Not fso.FileExists(configPath) Then
   WScript.Echo "Missing backend launch config: " & configPath
   WScript.Quit 1
 End If
-lines = fso.OpenTextFile(configPath, 1).ReadAll
-dataDir = Split(lines, vbCrLf)(3)
-pipePath = Split(lines, vbCrLf)(4)
+Dim cfgLines
+lines = Replace(Replace(fso.OpenTextFile(configPath, 1).ReadAll, vbCrLf, vbLf), vbCr, vbLf)
+cfgLines = Split(lines, vbLf)
+If UBound(cfgLines) < 4 Then
+  WScript.Echo "Malformed backend launch config: " & configPath
+  WScript.Quit 1
+End If
+dataDir = Trim(cfgLines(3))
+pipePath = Trim(cfgLines(4))
+dataDir = Replace(dataDir, "/", "\")
+If Len(dataDir) > 3 And Right(dataDir, 1) = "\" Then
+  dataDir = Left(dataDir, Len(dataDir) - 1)
+End If
 ' The frontend launcher passes session-correct values in the child environment;
 ' they win over the baked file lines (which carry the install-time session id).
 If Len(shell.Environment("PROCESS").Item("LLM_IME_DATA_DIR")) > 0 Then
@@ -153,12 +163,18 @@ Function Pad2(n)
 End Function
 
 Sub RetainLogs(fso, dirPath, keep)
-  Dim folder, f, names, count, i, j, tmp, keepFrom
+  Dim folder, f, names, count, cap, i, j, tmp, keepFrom
+  If Not fso.FolderExists(dirPath) Then Exit Sub
   Set folder = fso.GetFolder(dirPath)
-  ReDim names(512)
+  cap = 64
+  ReDim names(cap)
   count = 0
   For Each f In folder.Files
     If Left(f.Name, 12) = "backend-run-" And Right(f.Name, 4) = ".log" Then
+      If count > cap Then
+        cap = cap * 2
+        ReDim Preserve names(cap)
+      End If
       names(count) = f.Name
       count = count + 1
     End If
@@ -193,13 +209,95 @@ Sub LoadEnvFile(fso, shell, envPath)
   envFile.Close
 End Sub
 
+Function NormalizeSessionId(val)
+  NormalizeSessionId = ""
+  If IsNull(val) Or IsEmpty(val) Then Exit Function
+  If IsNumeric(val) Then
+    If CLng(val) >= 0 Then NormalizeSessionId = CStr(CLng(val))
+  End If
+End Function
+
 Function GetCurrentSessionId()
-  ' A child process always inherits our logon session, so ask a hidden
-  ' PowerShell child for its SessionId. Returns "" when unavailable (the
-  ' launch-config values are then used unchanged).
-  Dim tempPath, command, sidText
+  ' Resolve current Windows SessionId without spawning a child process first:
+  ' 1) WMI Win32_Process matching this wscript.exe/cscript.exe script path & owner
+  ' 2) WMI Win32_Process matching explorer.exe for the current user
+  ' 3) Hidden PowerShell child reading (Get-Process -Id $PID).SessionId
+  ' Returns "" when unavailable (launch-config values are then used unchanged).
+  Dim wmi, net, currentUser, procs, proc, cmdLine, u, d, ownerRc
+  Dim fullKey, nameKey, sid, fallbackSid, tempPath, command, sidText
   GetCurrentSessionId = ""
+  currentUser = ""
+  fullKey = LCase(WScript.ScriptFullName)
+  nameKey = LCase(WScript.ScriptName)
+
   On Error Resume Next
+  Set net = CreateObject("WScript.Network")
+  If Err.Number = 0 Then currentUser = LCase(Trim(net.UserName))
+  Err.Clear
+
+  Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+  If Err.Number = 0 And Not (wmi Is Nothing) Then
+    Set procs = wmi.ExecQuery("SELECT ProcessId, SessionId, CommandLine FROM Win32_Process WHERE Name='wscript.exe' OR Name='cscript.exe'")
+    If Err.Number = 0 Then
+      fallbackSid = ""
+      For Each proc In procs
+        cmdLine = ""
+        If Not IsNull(proc.CommandLine) Then cmdLine = LCase(CStr(proc.CommandLine))
+        If InStr(cmdLine, fullKey) > 0 Or (Len(nameKey) > 0 And InStr(cmdLine, nameKey) > 0) Then
+          sid = NormalizeSessionId(proc.SessionId)
+          If Len(sid) > 0 Then
+            u = "" : d = "" : ownerRc = -1
+            ownerRc = proc.GetOwner(u, d)
+            If Err.Number = 0 And ownerRc = 0 And Len(currentUser) > 0 Then
+              If LCase(Trim(u)) = currentUser Then
+                GetCurrentSessionId = sid
+                On Error GoTo 0
+                Exit Function
+              End If
+            Else
+              Err.Clear
+              If fallbackSid = "" Then fallbackSid = sid
+            End If
+          End If
+        End If
+      Next
+      If Len(fallbackSid) > 0 Then
+        GetCurrentSessionId = fallbackSid
+        On Error GoTo 0
+        Exit Function
+      End If
+    End If
+    Err.Clear
+
+    Set procs = wmi.ExecQuery("SELECT ProcessId, SessionId FROM Win32_Process WHERE Name='explorer.exe'")
+    If Err.Number = 0 Then
+      fallbackSid = ""
+      For Each proc In procs
+        sid = NormalizeSessionId(proc.SessionId)
+        If Len(sid) > 0 Then
+          u = "" : d = "" : ownerRc = -1
+          ownerRc = proc.GetOwner(u, d)
+          If Err.Number = 0 And ownerRc = 0 And Len(currentUser) > 0 Then
+            If LCase(Trim(u)) = currentUser Then
+              GetCurrentSessionId = sid
+              On Error GoTo 0
+              Exit Function
+            End If
+          Else
+            Err.Clear
+            If fallbackSid = "" And CLng(sid) > 0 Then fallbackSid = sid
+          End If
+        End If
+      Next
+      If Len(fallbackSid) > 0 Then
+        GetCurrentSessionId = fallbackSid
+        On Error GoTo 0
+        Exit Function
+      End If
+    End If
+    Err.Clear
+  End If
+
   tempPath = fso.BuildPath(fso.GetSpecialFolder(2).Path, "llm-ime-sid-" & fso.GetTempName())
   command = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command " & _
             Chr(34) & "(Get-Process -Id $PID).SessionId | Out-File -LiteralPath '" & tempPath & _
@@ -208,20 +306,19 @@ Function GetCurrentSessionId()
   If fso.FileExists(tempPath) Then
     sidText = Trim(fso.OpenTextFile(tempPath, 1).ReadAll)
     fso.DeleteFile tempPath, True
-    If Len(sidText) > 0 And IsNumeric(sidText) Then
-      If CLng(sidText) >= 0 Then GetCurrentSessionId = CStr(CLng(sidText))
-    End If
+    GetCurrentSessionId = NormalizeSessionId(sidText)
   End If
   On Error GoTo 0
 End Function
 
 Function RetargetSessionDir(path, sid)
-  Dim re
+  Dim re, normalized
+  normalized = Replace(path, "/", "\")
   Set re = New RegExp
   re.Pattern = "^(.*\\llm-ime\\sessions\\)\d+$"
   re.IgnoreCase = True
-  If re.Test(path) Then
-    RetargetSessionDir = re.Replace(path, "$1" & sid)
+  If re.Test(normalized) Then
+    RetargetSessionDir = re.Replace(normalized, "$1" & sid)
   Else
     RetargetSessionDir = path
   End If

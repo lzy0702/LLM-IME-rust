@@ -133,6 +133,14 @@ function Start-LlmImeBackend([string]$Vbs, [string]$WorkingDirectory, [string]$E
   }
 }
 
+function Get-LlmImeRunRegistryPath {
+  if ($global:LlmImeRunRegistryPath) { return $global:LlmImeRunRegistryPath }
+  if ($global:LlmImeRunOncePath) {
+    return (Join-Path (Split-Path $global:LlmImeRunOncePath -Parent) "Run")
+  }
+  return "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run"
+}
+
 $frontendTarget = Join-Path $targetRoot "frontend"
 $backendTarget = Join-Path $targetRoot "backend"
 $dllTarget = Join-Path $frontendTarget "LlmIme.dll"
@@ -167,7 +175,8 @@ foreach ($name in @("install.ps1", "install-sfx.ps1", "uninstall.ps1", "start-ba
   Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination (Join-Path $targetRoot $name) -Force
 }
 # Cross-package overwrite: remove known leftovers of the OLD package (model gguf files the
-# new set does not carry, NPU runtime DLLs, TBB debug DLLs). User data is never touched.
+# new set does not carry, NPU runtime DLLs, TBB debug DLLs, and pre-split root DLL/backup
+# files). User data is never touched.
 # The copy merges into the target, so "path exists after copy" cannot mean "the new package
 # carries it"; membership in the new package tree is the only reliable discriminator.
 $newTreeFiles = @{}
@@ -179,15 +188,44 @@ $residue = @()
 foreach ($rel in $oldTreeFiles) {
   if ($newTreeFiles.ContainsKey($rel)) { continue }
   if ($rel -match "^backend[\\/]model[\\/].+\.gguf$" -or $rel -match "openvino_intel_npu_[^\\]*\.dll$" -or
-      $rel -match "_debug\.dll$") {
+      $rel -match "_debug\.dll$" -or
+      $rel -match "^LlmIme\.dll$" -or
+      $rel -match "^LlmIme\.old(\.[0-9]+)?\.dll$" -or
+      $rel -match "^LlmIme\.dll\.old-[0-9]+$" -or
+      $rel -match "^\.backup[\\/]LlmIme\.previous\.dll$" -or
+      $rel -match "^\.backup[\\/](manifest\.json|com\.previous\.reg)$") {
     $residue += $rel
   }
 }
+$legacyTimestamp = Get-Date -Format "yyyyMMddHHmmss"
+$legacyStale = @()
 foreach ($rel in $residue) {
-  Remove-Item -LiteralPath (Join-Path $targetRoot $rel) -Force
-  Write-Host "Removed cross-package residue: $rel"
+  $full = Join-Path $targetRoot $rel
+  if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+  try {
+    Remove-Item -LiteralPath $full -Force -ErrorAction Stop
+    Write-Host "Removed cross-package residue: $rel"
+  } catch {
+    try {
+      $moved = "$full.old-$legacyTimestamp"
+      Move-Item -LiteralPath $full -Destination $moved -Force -ErrorAction Stop
+      $stale += $moved
+      $legacyStale += $moved
+      Write-Warning "Legacy residue was locked; moved aside for post-reboot cleanup: $rel"
+    } catch {
+      Write-Warning "Could not remove legacy residue ($rel): $_"
+    }
+  }
+}
+$legacyBackupDir = Join-Path $targetRoot ".backup"
+if ((Test-Path -LiteralPath $legacyBackupDir -PathType Container) -and
+    -not @(Get-ChildItem -LiteralPath $legacyBackupDir -Force -ErrorAction SilentlyContinue).Count) {
+  Remove-Item -LiteralPath $legacyBackupDir -Force -ErrorAction SilentlyContinue
+  Write-Host "Removed empty legacy backup directory: .backup"
 }
 $profileTouched = $false
+$runEntryTouched = $false
+$previousRunValue = $null
 try {
   Invoke-LlmImeComRegistration $dllTarget $true
   $profileTouched = $true
@@ -196,9 +234,33 @@ try {
   }
 
   $sessionId = (Get-Process -Id $PID).SessionId
-  $dataDir = Get-LlmImeDataDir
+  $dataDir = [IO.Path]::GetFullPath((Get-LlmImeDataDir))
   $configPath = Get-LlmImeBackendLaunchConfigPath
   New-Item -ItemType Directory -Path (Split-Path $configPath -Parent) -Force | Out-Null
+  if ($env:LOCALAPPDATA) {
+    $legacySettings = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "llm-ime\settings.json"))
+    $sessionSettings = [IO.Path]::GetFullPath((Join-Path $dataDir "settings.json"))
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals($legacySettings, $sessionSettings) -and
+        (Test-Path -LiteralPath $legacySettings -PathType Leaf)) {
+      New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+      if (-not (Test-Path -LiteralPath $sessionSettings -PathType Leaf)) {
+        Copy-Item -LiteralPath $legacySettings -Destination $sessionSettings -Force
+        Write-Host "Migrated legacy settings.json into session directory: $sessionSettings"
+      }
+      $migratedBackup = "$legacySettings.migrated"
+      try {
+        if (-not (Test-Path -LiteralPath $migratedBackup -PathType Leaf)) {
+          Move-Item -LiteralPath $legacySettings -Destination $migratedBackup -Force
+          Write-Host "Archived legacy root settings.json to $migratedBackup (active settings: $sessionSettings)"
+        } else {
+          Remove-Item -LiteralPath $legacySettings -Force
+          Write-Host "Removed superseded legacy root settings.json (active settings: $sessionSettings; backup: $migratedBackup)"
+        }
+      } catch {
+        Write-Warning "Legacy root settings.json still exists at $legacySettings (active settings: $sessionSettings): $_"
+      }
+    }
+  }
   $vbs = Join-Path $targetRoot "start-backend-hidden.vbs"
   $pipe = "\\.\pipe\llm_ime_s$sessionId"
   $launchLines = @($vbs, $backendTarget, "# llm-ime-installer", $dataDir, $pipe)
@@ -215,6 +277,20 @@ try {
     lockedFileAction = $LockedFileAction
   }
   Set-LlmImeUninstallEntry $targetRoot $scope
+  $runKey = Get-LlmImeRunRegistryPath
+  $existingRun = Get-ItemProperty -LiteralPath $runKey -Name "llm-ime-backend" -ErrorAction SilentlyContinue
+  if ($existingRun) {
+    $previousRunValue = $existingRun."llm-ime-backend"
+  }
+  $runCommand = "wscript.exe //B //Nologo `"$vbs`""
+  New-Item -Path $runKey -Force | Out-Null
+  New-ItemProperty -Path $runKey -Name "llm-ime-backend" -Value $runCommand -PropertyType String -Force | Out-Null
+  $runEntryTouched = $true
+  if ($previousRunValue -and $previousRunValue -ne $runCommand) {
+    Write-Host "Updated HKCU Run startup entry 'llm-ime-backend': $previousRunValue -> $runCommand"
+  } elseif (-not $previousRunValue) {
+    Write-Host "Registered HKCU Run startup entry 'llm-ime-backend': $runCommand"
+  }
   if (-not $SkipPrecompile) {
     $ovRuntime = Join-Path $backendTarget "openvino"
     if (-not (Test-Path -LiteralPath $ovRuntime -PathType Container)) {
@@ -300,9 +376,23 @@ try {
     $cleanup = New-LlmImeCleanupScript $stale
     Set-LlmImeRunOnceCleanup $cleanup $allUsers
     Write-Host "Locked leftovers scheduled for deletion after sign-out/reboot: $cleanup"
+  } elseif ($legacyStale.Count -gt 0 -and -not $locked.Kill) {
+    $cleanup = New-LlmImeCleanupScript $legacyStale
+    Set-LlmImeRunOnceCleanup $cleanup $allUsers
+    Write-Host "Locked legacy leftovers scheduled for deletion after sign-out/reboot: $cleanup"
   }
 } catch {
   Remove-LlmImeBackendLaunchConfig
+  if ($runEntryTouched) {
+    try {
+      $runKey = Get-LlmImeRunRegistryPath
+      if ($null -ne $previousRunValue) {
+        New-ItemProperty -Path $runKey -Name "llm-ime-backend" -Value $previousRunValue -PropertyType String -Force | Out-Null
+      } else {
+        Remove-ItemProperty -Path $runKey -Name "llm-ime-backend" -ErrorAction SilentlyContinue
+      }
+    } catch { }
+  }
   try {
     Restore-LlmImeInstallation $dllTarget $backup $profileTouched
   } finally {
