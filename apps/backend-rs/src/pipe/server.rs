@@ -15,6 +15,7 @@ use crate::http::SettingsHub;
 use crate::pipe::security::ClientTrust;
 
 const RESPONSE_CHANNEL_CAPACITY: usize = 64;
+const MAX_SESSION_CANCEL_ENTRIES: usize = 256;
 
 fn normalize_session_id(raw: &str) -> &str {
     if raw.is_empty() {
@@ -24,10 +25,25 @@ fn normalize_session_id(raw: &str) -> &str {
     }
 }
 
+struct WatermarkEntry {
+    watermark: Arc<AtomicU64>,
+    last_touch: u64,
+}
+
+#[derive(Default)]
+struct CancelMapInner {
+    clock: u64,
+    entries: HashMap<String, WatermarkEntry>,
+}
+
 /// Shared per-session generation cancellation watermark map for in-band `CancelGeneration`.
+///
+/// Bounded to `MAX_SESSION_CANCEL_ENTRIES` (`256`) via LRU eviction that prefers entries with
+/// `Arc::strong_count == 1` (no in-flight `CancelToken` holders), preventing unbounded growth
+/// across ephemeral `tsf-{pid}-{addr:x}` desktop sessions while never orphaning active queries.
 #[derive(Default)]
 pub struct SessionCancelMap {
-    watermarks: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    inner: Mutex<CancelMapInner>,
 }
 
 impl SessionCancelMap {
@@ -35,13 +51,56 @@ impl SessionCancelMap {
         Self::default()
     }
 
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn watermark_for(&self, session_id: &str) -> Arc<AtomicU64> {
         let key = normalize_session_id(session_id);
-        let mut map = self.watermarks.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(key.to_owned())
-                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
-        )
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clock = guard.clock.saturating_add(1);
+        let touch = guard.clock;
+        if let Some(existing) = guard.entries.get_mut(key) {
+            existing.last_touch = touch;
+            return Arc::clone(&existing.watermark);
+        }
+        while guard.entries.len() >= MAX_SESSION_CANCEL_ENTRIES {
+            let victim = guard
+                .entries
+                .iter()
+                .filter(|(_, e)| Arc::strong_count(&e.watermark) == 1)
+                .min_by_key(|(k, e)| (e.last_touch, k.as_str()))
+                .or_else(|| {
+                    guard
+                        .entries
+                        .iter()
+                        .min_by_key(|(k, e)| (e.last_touch, k.as_str()))
+                })
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(v) => {
+                    guard.entries.remove(&v);
+                }
+                None => break,
+            }
+        }
+        let wm = Arc::new(AtomicU64::new(0));
+        guard.entries.insert(
+            key.to_owned(),
+            WatermarkEntry {
+                watermark: Arc::clone(&wm),
+                last_touch: touch,
+            },
+        );
+        wm
     }
 
     pub fn advance_watermark(&self, session_id: &str, up_to_generation: u64) {
@@ -278,33 +337,35 @@ pub async fn serve_lim2_connection_with_trust_fn<E, R, W, F>(
                 update,
                 learn,
             } => {
+                // Processed inline on the reader loop (still transactional on disconnect since
+                // `spawn_blocking` runs to completion with `cancel = None`) so pipelined
+                // `Commit -> QueryCandidates` or `Commit -> Hello(warmup)` strictly preserve
+                // commit-before-query causality on `core_mu`.
                 let core_c = Arc::clone(&core);
-                let hub_c = Arc::clone(&settings_hub);
-                let tx_c = resp_tx.clone();
-                tokio::spawn(async move {
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        core_c.commit(CommitReq {
-                            session_id,
-                            text,
-                            is_new,
-                            update,
-                            learn,
-                        })
+                let outcome = tokio::task::spawn_blocking(move || {
+                    core_c.commit(CommitReq {
+                        session_id,
+                        text,
+                        is_new,
+                        update,
+                        learn,
                     })
-                    .await;
-                    let epoch = hub_c.current_epoch();
-                    let result = match outcome {
-                        Ok(o) => Ok(ServerResp::Committed {
-                            committed_text: o.committed_text,
-                            punct_style: o.punct_style,
-                        }),
-                        Err(join_err) => Err(RpcError {
-                            code: RpcErrorCode::Internal,
-                            message: format!("commit task failed: {join_err}"),
-                        }),
-                    };
-                    let _ = send_response(&tx_c, req_id, epoch, result).await;
-                });
+                })
+                .await;
+                let epoch = settings_hub.current_epoch();
+                let result = match outcome {
+                    Ok(o) => Ok(ServerResp::Committed {
+                        committed_text: o.committed_text,
+                        punct_style: o.punct_style,
+                    }),
+                    Err(join_err) => Err(RpcError {
+                        code: RpcErrorCode::Internal,
+                        message: format!("commit task failed: {join_err}"),
+                    }),
+                };
+                if !send_response(&resp_tx, req_id, epoch, result).await {
+                    break;
+                }
             }
             ClientMsg::ResetSession { session_id } => {
                 let epoch = settings_hub.current_epoch();

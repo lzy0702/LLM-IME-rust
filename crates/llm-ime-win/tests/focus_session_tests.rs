@@ -8,17 +8,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use llm_ime_fe_core::{Candidate, RectI};
 use llm_ime_proto::{
     ClientFrame, ClientMsg, FrontendSettings, LIM2_PROTO_VERSION, PunctStyle, ServerFrame,
     ServerResp, WireCandidate, decode_lim2_header, decode_lim2_payload, encode_lim2_frame,
 };
+use llm_ime_win::com::class_factory::dll_can_unload_now;
 use llm_ime_win::ipc::overlapped::{OverlappedReadOp, OverlappedWriteOp, OwnedEvent, OwnedHandle};
 use llm_ime_win::ipc::worker::{BackendWorker, WorkerEvent};
 use llm_ime_win::tsf::text_service::{TextService, derive_focus_session_id};
 use mock_tsf::MockTsfHost;
 use windows::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
-    WIN32_ERROR, WPARAM,
+    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LPARAM, RECT, S_OK,
+    WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -28,7 +30,8 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::TextServices::{
-    ITfKeyEventSink, ITfTextInputProcessorEx, ITfThreadFocusSink, ITfThreadMgrEventSink,
+    ITfContextView, ITfKeyEventSink, ITfTextInputProcessorEx, ITfTextLayoutSink,
+    ITfThreadFocusSink, ITfThreadMgrEventSink, TF_E_NOLAYOUT, TF_LC_CHANGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -746,4 +749,205 @@ fn backend_worker_switch_session_updates_all_requests_and_persists_across_reconn
         )),
         "post-reconnect QueryCandidates must use preserved session_id: {c2:?}"
     );
+}
+
+#[test]
+fn electron_caret_follow_does_not_poison_center_fallback_and_clears_on_focus_or_hide() {
+    let before_refs = llm_ime_win::module_ref_count();
+    {
+        let pipe_name = unique_pipe_name("electron_caret_follow");
+        let svc_obj = ComObject::new(TextService::with_pipe_path(&pipe_name));
+        let tip: ITfTextInputProcessorEx = svc_obj.to_interface();
+        let key_sink: ITfKeyEventSink = tip.cast().expect("ITfKeyEventSink");
+        let event_sink: ITfThreadMgrEventSink = tip.cast().expect("ITfThreadMgrEventSink");
+        let focus_sink: ITfThreadFocusSink = tip.cast().expect("ITfThreadFocusSink");
+        let layout_sink: ITfTextLayoutSink = tip.cast().expect("ITfTextLayoutSink");
+
+        let host = MockTsfHost::new();
+        // Sub-context inside the same Electron process passed directly to `OnKeyDown`
+        // without a separate `OnSetFocus` event.
+        let sub_host = MockTsfHost::new();
+
+        unsafe { tip.ActivateEx(&host.thread_mgr, 88, 0) }.expect("ActivateEx");
+        assert_eq!(sub_host.context_sink_count(), 0);
+
+        // 1. Simulate Chromium/Electron first-frame `TS_E_NOLAYOUT` + collapsed `{0,0,0,0}` selection:
+        // Tier-4 center fallback positions temporarily, MUST NOT poison `last_caret_rect`, and
+        // `ITfTextLayoutSink` must automatically advise onto `sub_host.context`.
+        {
+            let mut doc = sub_host.doc().borrow_mut();
+            doc.caret_hr = TF_E_NOLAYOUT;
+            doc.selection_caret = Some(RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            });
+        }
+        let _ = unsafe { key_sink.OnKeyDown(&sub_host.context, WPARAM(b'C' as usize), LPARAM(0)) };
+        assert_eq!(sub_host.document_text(), "c");
+        assert_eq!(
+            sub_host.context_sink_count(),
+            1,
+            "ITfTextLayoutSink must be advised onto candidate_context even without OnSetFocus"
+        );
+        assert_eq!(
+            svc_obj.last_caret_rect_for_test(),
+            None,
+            "Tier-4 center fallback must NEVER poison ui.last_caret_rect"
+        );
+
+        // 2. Renderer finishes layout at the bottom of the Electron window (`{380, 910, 408, 934}`),
+        // while `GetSelection` remains collapsed/0-width `{0, 0, 0, 0}`. Firing `OnLayoutChange`
+        // must resolve via active `ITfComposition::GetRange()` and cache the live bottom rect!
+        {
+            let mut doc = sub_host.doc().borrow_mut();
+            doc.caret_hr = S_OK;
+            doc.caret = RECT {
+                left: 380,
+                top: 910,
+                right: 408,
+                bottom: 934,
+            };
+        }
+        unsafe {
+            layout_sink
+                .OnLayoutChange(
+                    &sub_host.context,
+                    TF_LC_CHANGE,
+                    None::<&ITfContextView>,
+                )
+                .expect("OnLayoutChange");
+        }
+        pump_sta_messages();
+
+        let expected_bottom = RectI {
+            left: 380,
+            top: 910,
+            right: 408,
+            bottom: 934,
+        };
+        assert_eq!(svc_obj.last_caret_rect_for_test(), Some(expected_bottom));
+
+        // 3. Typing `'E'` (`"ce"`) with a 0-width vertical caret `{412, 910, 412, 934}` updates
+        // `last_caret_rect` cleanly to `{412, 910, 413, 934}` instead of falling back to center.
+        {
+            let mut doc = sub_host.doc().borrow_mut();
+            doc.caret = RECT {
+                left: 412,
+                top: 910,
+                right: 412,
+                bottom: 934,
+            };
+        }
+        let _ = unsafe { key_sink.OnKeyDown(&sub_host.context, WPARAM(b'E' as usize), LPARAM(0)) };
+        assert_eq!(sub_host.document_text(), "ce");
+        let gen_id = svc_obj.current_generation();
+        svc_obj.apply_worker_event_for_test(
+            &sub_host.context,
+            88,
+            WorkerEvent::CandidatesReady {
+                generation: gen_id,
+                keys: "ce".into(),
+                candidates: vec![Candidate::new("测", 2)],
+                punct_style: PunctStyle::Full,
+                total_count: 1,
+            },
+        );
+        assert_eq!(
+            svc_obj.last_caret_rect_for_test(),
+            Some(RectI {
+                left: 412,
+                top: 910,
+                right: 413,
+                bottom: 934,
+            })
+        );
+
+        // 4. Same-DocumentMgr DOM focus switches (`OnSetFocus`, `OnPushContext`, `OnPopContext`,
+        // `OnSetThreadFocus`) and committing/hiding MUST clear `ui.last_caret_rect` while
+        // preserving `ITfTextLayoutSink` on `sub_host.context` (`composition.active_context()`).
+        unsafe {
+            event_sink
+                .OnSetFocus(&host.document_mgr, &host.document_mgr)
+                .expect("same-doc OnSetFocus");
+        }
+        assert_eq!(
+            svc_obj.last_caret_rect_for_test(),
+            None,
+            "OnSetFocus within same Electron ITfDocumentMgr must clear stale last_caret_rect"
+        );
+        assert_eq!(
+            sub_host.context_sink_count(),
+            1,
+            "P2-FE1: same-doc OnSetFocus while composing must keep layout sink on active composition context"
+        );
+        assert_eq!(host.context_sink_count(), 0);
+
+        // Re-populate `last_caret_rect` via layout update, then commit `'1'` -> `!show` clears it.
+        unsafe {
+            layout_sink
+                .OnLayoutChange(
+                    &sub_host.context,
+                    TF_LC_CHANGE,
+                    None::<&ITfContextView>,
+                )
+                .expect("OnLayoutChange after same-doc OnSetFocus");
+        }
+        pump_sta_messages();
+        assert!(svc_obj.last_caret_rect_for_test().is_some());
+
+        let _ = unsafe { key_sink.OnKeyDown(&sub_host.context, WPARAM(b'1' as usize), LPARAM(0)) };
+        assert_eq!(sub_host.document_text(), "测");
+        assert_eq!(
+            svc_obj.last_caret_rect_for_test(),
+            None,
+            "hiding candidate UI after commit must clear last_caret_rect"
+        );
+
+        // Also verify `OnPushContext`, `OnPopContext`, and `OnSetThreadFocus` clear stale caret
+        // AND keep `ITfTextLayoutSink` bound to `sub_host.context` while composing.
+        let _ = unsafe { key_sink.OnKeyDown(&sub_host.context, WPARAM(b'C' as usize), LPARAM(0)) };
+        assert!(svc_obj.last_caret_rect_for_test().is_some());
+        unsafe {
+            event_sink
+                .OnPushContext(&host.context)
+                .expect("OnPushContext");
+        }
+        assert_eq!(svc_obj.last_caret_rect_for_test(), None);
+        assert_eq!(sub_host.context_sink_count(), 1);
+        assert_eq!(host.context_sink_count(), 0);
+
+        let _ = unsafe { key_sink.OnKeyDown(&sub_host.context, WPARAM(b'E' as usize), LPARAM(0)) };
+        assert!(svc_obj.last_caret_rect_for_test().is_some());
+        unsafe {
+            event_sink
+                .OnPopContext(&host.context)
+                .expect("OnPopContext");
+        }
+        assert_eq!(svc_obj.last_caret_rect_for_test(), None);
+        assert_eq!(sub_host.context_sink_count(), 1);
+        assert_eq!(host.context_sink_count(), 0);
+
+        let _ = unsafe { key_sink.OnKeyDown(&sub_host.context, WPARAM(b'A' as usize), LPARAM(0)) };
+        assert!(svc_obj.last_caret_rect_for_test().is_some());
+        unsafe {
+            focus_sink.OnSetThreadFocus().expect("OnSetThreadFocus");
+        }
+        assert_eq!(svc_obj.last_caret_rect_for_test(), None);
+        assert_eq!(sub_host.context_sink_count(), 1);
+        assert_eq!(host.context_sink_count(), 0);
+
+        unsafe { tip.Deactivate() }.expect("Deactivate");
+        assert_eq!(
+            sub_host.context_sink_count(),
+            0,
+            "Deactivate must unadvise ITfTextLayoutSink cleanly (zero COM ref-count cycle)"
+        );
+    }
+    if before_refs == 0 {
+        assert_eq!(dll_can_unload_now(), S_OK);
+    } else {
+        assert_eq!(llm_ime_win::module_ref_count(), before_refs);
+    }
 }

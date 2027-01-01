@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -141,6 +141,21 @@ impl CompositionController {
             .get()
             .ok()
             .and_then(|inner| inner.state.borrow().context.clone())
+    }
+
+    /// Returns the active `ITfComposition` if and only if its owning `ITfContext`
+    /// matches `target_context` by canonical COM `IUnknown` identity.
+    pub fn composition_for_context(&self, target_context: &ITfContext) -> Option<ITfComposition> {
+        let (comp, active_ctx) = self.inner.get().ok().map(|inner| {
+            let state = inner.state.borrow();
+            (state.composition.clone(), state.context.clone())
+        })?;
+        let active_ctx = active_ctx?;
+        if same_com_object(&active_ctx, target_context) {
+            comp
+        } else {
+            None
+        }
     }
 
     pub fn start_or_update(
@@ -424,6 +439,7 @@ impl CompositionController {
             *out = CompositionOpResult::default();
         }
         let shared_result = Arc::new(StaCell::new(RefCell::new(CompositionOpResult::default())));
+        let shared_hr = Arc::new(StaCell::new(Cell::new(S_OK)));
         let session: ITfEditSession = CompositionEditSession {
             controller: self.clone(),
             context: StaCell::new(context.clone()),
@@ -432,6 +448,7 @@ impl CompositionController {
             remaining: StaCell::new(RefCell::new(remaining)),
             attribute_atom,
             result: Arc::clone(&shared_result),
+            session_hr: Arc::clone(&shared_hr),
         }
         .into();
 
@@ -441,7 +458,10 @@ impl CompositionController {
         if let (Some(out), Ok(cell)) = (result, shared_result.get()) {
             *out = *cell.borrow();
         }
+        let recorded_hr = shared_hr.get().map(|c| c.get()).unwrap_or(S_OK);
         match req_res {
+            Ok(session_hr) if session_hr.is_err() => session_hr,
+            Ok(_) if recorded_hr != S_OK => recorded_hr,
             Ok(session_hr) => session_hr,
             Err(err) => err.code(),
         }
@@ -557,7 +577,7 @@ fn reset_composition_fields(state: &mut CompositionState) {
     state.ending = false;
 }
 
-fn same_com_object<A: Interface, B: Interface>(a: &A, b: &B) -> bool {
+pub(crate) fn same_com_object<A: Interface, B: Interface>(a: &A, b: &B) -> bool {
     let a_unk = a.cast::<windows_core::IUnknown>().ok();
     let b_unk = b.cast::<windows_core::IUnknown>().ok();
     match (a_unk, b_unk) {
@@ -619,7 +639,7 @@ fn set_preedit(
 }
 
 fn hr_to_result(hr: HRESULT) -> Result<()> {
-    if hr == S_OK {
+    if hr.is_ok() {
         Ok(())
     } else {
         Err(Error::from_hresult(hr))
@@ -635,6 +655,7 @@ struct CompositionEditSession {
     remaining: StaCell<RefCell<Vec<u16>>>,
     attribute_atom: u32,
     result: Arc<StaCell<RefCell<CompositionOpResult>>>,
+    session_hr: Arc<StaCell<Cell<HRESULT>>>,
 }
 
 impl CompositionEditSession {
@@ -832,6 +853,9 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                 EditOperation::CleanupResidual => S_OK,
             };
 
+            if let Ok(cell) = self.session_hr.get() {
+                cell.set(hr);
+            }
             hr_to_result(hr)
         })
     }

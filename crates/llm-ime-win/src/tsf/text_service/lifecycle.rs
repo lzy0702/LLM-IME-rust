@@ -21,13 +21,14 @@ use crate::com_try;
 use crate::ipc::BackendWorker;
 use crate::sta_cell::StaCell;
 use crate::system::diagnostics::{install_crash_dump_handler_tracked, remove_crash_dump_handler};
+use crate::tsf::composition::same_com_object;
 use crate::tsf::guids::{GUID_DISPLAY_ATTRIBUTE, GUID_IME_MODE_PRESERVED_KEY};
 use crate::tsf::text_service::{
     TF_INVALID_COOKIE, TextService, TextService_Impl, WM_CANDIDATE_LAYOUT, compartments, msg_window,
 };
 use crate::ui::uiless_element::{CandidateUiElement, CandidateUiElementCallbacks};
 
-fn invoke_with_bridge<R>(
+pub(crate) fn invoke_with_bridge<R>(
     bridge: &Arc<StaCell<Cell<*const TextService_Impl>>>,
     f: impl FnOnce(&TextService_Impl) -> R,
 ) -> Option<R> {
@@ -349,6 +350,24 @@ fn unregister_preserved_key(km: &ITfKeystrokeMgr) {
 
 pub(crate) fn update_text_layout_sink(this: &TextService_Impl, new_ctx: Option<&ITfContext>) {
     let service = this.self_service();
+    if let Some(target) = new_ctx {
+        let cur_ctx = match (service.tsf.get(), service.text_layout_cookie.get()) {
+            (Ok(tsf_cell), Ok(cookie_cell)) if cookie_cell.get() != TF_INVALID_COOKIE => {
+                tsf_cell.borrow().text_layout_context.clone()
+            }
+            _ => None,
+        };
+        if cur_ctx
+            .as_ref()
+            .is_some_and(|cur| same_com_object(cur, target))
+        {
+            if let Ok(tsf_cell) = service.tsf.get() {
+                tsf_cell.borrow_mut().focused_context = Some(target.clone());
+            }
+            return;
+        }
+    }
+
     let (old_ctx, old_cookie) = match (service.tsf.get(), service.text_layout_cookie.get()) {
         (Ok(tsf_cell), Ok(cookie_cell)) => {
             let ctx = tsf_cell.borrow_mut().text_layout_context.take();
@@ -383,6 +402,15 @@ pub(crate) fn update_text_layout_sink(this: &TextService_Impl, new_ctx: Option<&
     }
 }
 
+fn active_composition_context(service: &TextService) -> Option<ITfContext> {
+    let ctrl = service.composition.get().ok().map(|c| c.borrow().clone())?;
+    if ctrl.has_composition() {
+        ctrl.active_context()
+    } else {
+        None
+    }
+}
+
 impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnInitDocumentMgr(&self, _pdim: InRef<'_, ITfDocumentMgr>) -> Result<()> {
         Ok(())
@@ -401,11 +429,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         pdimprevfocus: InRef<'_, ITfDocumentMgr>,
     ) -> Result<()> {
         com_try!({
-            let next_ctx = pdimfocus
-                .as_ref()
-                .and_then(|dm| unsafe { dm.GetTop() }.ok());
-            update_text_layout_sink(self, next_ctx.as_ref());
-
+            self.clear_last_caret_rect();
             let switched_between_distinct_docs =
                 match (pdimfocus.as_ref(), pdimprevfocus.as_ref()) {
                     (Some(focus), Some(prev)) => !same_document_mgr(focus, prev),
@@ -413,8 +437,18 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                 };
             if switched_between_distinct_docs {
                 self.cancel_input();
+                let next_ctx = pdimfocus
+                    .as_ref()
+                    .and_then(|dm| unsafe { dm.GetTop() }.ok());
+                update_text_layout_sink(self, next_ctx.as_ref());
             } else {
                 self.preserve_input_across_context_change();
+                let layout_ctx = active_composition_context(self).or_else(|| {
+                    pdimfocus
+                        .as_ref()
+                        .and_then(|dm| unsafe { dm.GetTop() }.ok())
+                });
+                update_text_layout_sink(self, layout_ctx.as_ref());
             }
             self.sync_focus_session(pdimfocus.as_ref());
             Ok(())
@@ -423,15 +457,28 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
 
     fn OnPushContext(&self, pic: InRef<'_, ITfContext>) -> Result<()> {
         com_try!({
-            update_text_layout_sink(self, pic.as_ref());
+            self.clear_last_caret_rect();
             self.preserve_input_across_context_change();
+            let layout_ctx =
+                active_composition_context(self).or_else(|| pic.as_ref().cloned());
+            update_text_layout_sink(self, layout_ctx.as_ref());
             Ok(())
         })
     }
 
     fn OnPopContext(&self, _pic: InRef<'_, ITfContext>) -> Result<()> {
         com_try!({
+            self.clear_last_caret_rect();
             self.preserve_input_across_context_change();
+            let layout_ctx = active_composition_context(self).or_else(|| {
+                self.tsf
+                    .get()
+                    .ok()
+                    .and_then(|c| c.borrow().thread_mgr.clone())
+                    .and_then(|tm| unsafe { tm.GetFocus() }.ok())
+                    .and_then(|dm| unsafe { dm.GetTop() }.ok())
+            });
+            update_text_layout_sink(self, layout_ctx.as_ref());
             Ok(())
         })
     }
@@ -440,14 +487,18 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
 impl ITfThreadFocusSink_Impl for TextService_Impl {
     fn OnSetThreadFocus(&self) -> Result<()> {
         com_try!({
+            self.clear_last_caret_rect();
             let tm = self.tsf.get()?.borrow().thread_mgr.clone();
             let focused_dm = tm
                 .as_ref()
                 .and_then(|thread_mgr| unsafe { thread_mgr.GetFocus() }.ok());
-            if let Some(dm) = focused_dm.as_ref() {
-                if let Ok(ctx) = unsafe { dm.GetTop() } {
-                    update_text_layout_sink(self, Some(&ctx));
-                }
+            let layout_ctx = active_composition_context(self).or_else(|| {
+                focused_dm
+                    .as_ref()
+                    .and_then(|dm| unsafe { dm.GetTop() }.ok())
+            });
+            if let Some(ctx) = layout_ctx.as_ref() {
+                update_text_layout_sink(self, Some(ctx));
             }
             self.sync_focus_session(focused_dm.as_ref());
             let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());

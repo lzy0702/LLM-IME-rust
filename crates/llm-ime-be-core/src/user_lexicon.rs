@@ -144,7 +144,7 @@ fn shadows_high_freq_static_word(word: &str, dict: &Dict, ci: &CharIndex) -> boo
         lattice.push(set);
     }
     let lattice_opt = if has_alt { Some(&lattice) } else { None };
-    let hits = dict.lookup_words(&primary, 16, lattice_opt, None);
+    let hits = dict.lookup_words(&primary, usize::MAX, lattice_opt, None);
     hits.iter().any(|entry| {
         entry.syllables.len() == readings.len()
             && entry.freq >= PROMPT_HIGH_FREQ_HOMOPHONE_THRESHOLD

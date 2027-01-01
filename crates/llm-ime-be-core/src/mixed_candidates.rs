@@ -183,7 +183,14 @@ fn is_covering(cand: &RankedCandidate, syllable_count: usize) -> bool {
     cand.remain_keys.is_empty() && cand.pinyin.len() == syllable_count
 }
 
-fn plan_run(seg: &MixedSegment, seg_index: usize, env: &MixedEnv<'_>, use_model: bool) -> RunPlan {
+fn plan_run(
+    seg: &MixedSegment,
+    seg_index: usize,
+    env: &MixedEnv<'_>,
+    call_segment_cands: bool,
+    use_commit_offset_model: bool,
+    promote_run_homophones: bool,
+) -> RunPlan {
     let mut plan = RunPlan {
         seg_index,
         syllables: Vec::new(),
@@ -283,11 +290,11 @@ fn plan_run(seg: &MixedSegment, seg_index: usize, env: &MixedEnv<'_>, use_model:
         }
     }
 
-    if !use_model {
+    if !call_segment_cands {
         return plan;
     }
 
-    for cand in (env.segment_candidates)(&seg.text, true) {
+    for cand in (env.segment_candidates)(&seg.text, use_commit_offset_model) {
         if cand.word.is_empty() {
             continue;
         }
@@ -307,7 +314,7 @@ fn plan_run(seg: &MixedSegment, seg_index: usize, env: &MixedEnv<'_>, use_model:
         plan.partial.push(cand);
     }
 
-    if !plan.dict_word.is_empty() {
+    if use_commit_offset_model && promote_run_homophones && !plan.dict_word.is_empty() {
         promote_homophone(
             env.dict,
             &plan.syllables,
@@ -515,6 +522,24 @@ pub fn build_mixed_candidates(
     split: &MixedSplit,
     env: &MixedEnv<'_>,
 ) -> Vec<RankedCandidate> {
+    build_mixed_candidates_with_options(keys, split, env, false, true)
+}
+
+/// Option-controlled mixed-candidate builder:
+/// - `leading_run_model_only = true`: restricts `commit_offset` model queries (`use_model = true`)
+///   to `seg_index == 0`, preventing pre-prefix `last_result` probabilities from polluting
+///   post-prefix runs (`seg_index > 0`, e.g. `powershellgongshi`), while still querying
+///   non-model `segment_candidates(text, false)` on single-run mixed input for partials & user words.
+/// - `promote_run_homophones = false`: skips legacy pre-Mode-D `1.05` homophone promotion so stale
+///   run-level scores can never override Mode D whole-string `winner_prop_idx == 0`, while keeping
+///   single-exit V2 `apply_ngram_boost` intact.
+pub fn build_mixed_candidates_with_options(
+    keys: &str,
+    split: &MixedSplit,
+    env: &MixedEnv<'_>,
+    leading_run_model_only: bool,
+    promote_run_homophones: bool,
+) -> Vec<RankedCandidate> {
     let mut candidates: Vec<RankedCandidate> = Vec::new();
     let literals = literal_text(&split.segments);
     let pure = pure_chinese_candidate(
@@ -563,8 +588,21 @@ pub fn build_mixed_candidates(
 
         let mut plans: Vec<RunPlan> = Vec::with_capacity(run_indices.len());
         for (i, &seg_index) in run_indices.iter().enumerate() {
-            let use_model = i == model_run && !run_syllables[i].is_empty();
-            plans.push(plan_run(&split.segments[seg_index], seg_index, env, use_model));
+            let is_target_run = i == model_run && !run_syllables[i].is_empty();
+            let use_commit_offset_model =
+                is_target_run && (!leading_run_model_only || seg_index == 0);
+            // Single-run mixed (`powershellgongshi`, `powershellyinggai`) still needs non-model
+            // `segment_candidates(text, false)` when `seg_index > 0` for partial & user-lexicon words.
+            let call_segment_cands =
+                use_commit_offset_model || (is_target_run && run_indices.len() == 1);
+            plans.push(plan_run(
+                &split.segments[seg_index],
+                seg_index,
+                env,
+                call_segment_cands,
+                use_commit_offset_model,
+                promote_run_homophones,
+            ));
         }
 
         if plans.len() == 1 {
@@ -593,6 +631,14 @@ pub fn build_mixed_candidates(
         candidates.push(raw_literal_candidate(keys, keys));
         if let Some(p) = pure {
             candidates.push(p);
+        }
+    }
+
+    if !promote_run_homophones {
+        for cand in &mut candidates {
+            if cand.remain_keys.is_empty() {
+                cand.score = cand.score.min(0.99);
+            }
         }
     }
 

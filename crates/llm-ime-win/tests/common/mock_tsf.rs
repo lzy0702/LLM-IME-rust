@@ -55,6 +55,8 @@ pub struct MockDocument {
     pub(crate) compositions: Vec<ComObject<MockComposition>>,
     pub document_mgr: Option<ITfDocumentMgr>,
     pub caret: RECT,
+    pub selection_caret: Option<RECT>,
+    pub(crate) last_selection_range_unk: usize,
     pub caret_clipped: bool,
     pub view_window: HWND,
 
@@ -157,6 +159,10 @@ impl MockTsfHost {
 
     pub fn preserved_keys(&self) -> Vec<(GUID, TF_PRESERVEDKEY)> {
         self.tm_obj.preserved_keys()
+    }
+
+    pub fn context_sink_count(&self) -> usize {
+        self.context_obj.sink_count()
     }
 }
 
@@ -537,13 +543,24 @@ impl ITfContextView_Impl for MockContextView_Impl {
         prc: *mut RECT,
         pfclipped: *mut BOOL,
     ) -> Result<()> {
-        if prange.is_none() || prc.is_null() || pfclipped.is_null() {
+        let Some(range) = prange.as_ref() else {
+            return Err(Error::from_hresult(E_POINTER));
+        };
+        if prc.is_null() || pfclipped.is_null() {
             return Err(Error::from_hresult(E_POINTER));
         }
+        let range_unk = range
+            .cast::<IUnknown>()
+            .map(|u| u.as_raw() as usize)
+            .unwrap_or(0);
         let doc = self.document.get()?.borrow();
         hr_to_result(doc.caret_hr)?;
+        let chosen = match doc.selection_caret {
+            Some(sel_rc) if range_unk != 0 && range_unk == doc.last_selection_range_unk => sel_rc,
+            _ => doc.caret,
+        };
         unsafe {
-            *prc = doc.caret;
+            *prc = chosen;
             *pfclipped = doc.caret_clipped.into();
         }
         Ok(())
@@ -602,6 +619,10 @@ impl MockContext {
         if let Ok(cm) = self.compartments.get() {
             cm.clear_sinks();
         }
+    }
+
+    pub fn sink_count(&self) -> usize {
+        self.sinks.get().map(|s| s.borrow().len()).unwrap_or(0)
     }
 }
 
@@ -674,6 +695,9 @@ impl ITfContext_Impl for MockContext_Impl {
             return Err(Error::from_hresult(E_POINTER));
         }
         let range: ITfRange = MockRange::new(Arc::clone(&self.document)).into();
+        if let Ok(unk) = range.cast::<IUnknown>() {
+            self.document.get()?.borrow_mut().last_selection_range_unk = unk.as_raw() as usize;
+        }
         unsafe {
             (*pselection).range = std::mem::ManuallyDrop::new(Some(range));
             (*pselection).style = Default::default();

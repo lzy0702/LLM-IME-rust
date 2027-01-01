@@ -28,4 +28,7 @@ pub use tsf::guids::{
     GUID_IME_MODE_PRESERVED_KEY, GUID_PROFILE, GUID_TEXT_SERVICE_CLSID, LANGID_ZH_CN,
     PROFILE_DISPLAY_NAME_RESOURCE_ID, PROFILE_ICON_INDEX, PROFILE_TIP, TEXT_SERVICE_DESCRIPTION,
 };
-pub use ui::{resolve_caret_rect, CandidateWindow, CaretEditSession};
+pub use ui::{
+    normalize_caret_rect, resolve_caret_rect, resolve_caret_rect_with_composition, CandidateWindow,
+    CaretEditSession, CaretResolution,
+};
