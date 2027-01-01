@@ -1,7 +1,8 @@
-# C++ 后端（唯一运行后端）
+# C++ 后端（历史对照基线）
 
-C++ 后端位于 `apps/backend-cpp`，是仓库唯一的运行后端。旧 node 后端已移除，但它定义的
-命名管道协议和 HTTP 管理 API 被完整继承，因此 TSF 前端与管理页的调用方式不变。
+> **状态更新（2026-12-31）**：本仓库已完成全量 Rust 重写与纯 `LIM2` 切流，生产后端已迁移至 `apps/backend-rs`（`llm_ime_backend.exe`，Option A：`CPU` / `Vulkan` / `CUDA`）。本文档与 `apps/backend-cpp` 保留作为 C++ 对照参考，完整设计见 [2026-12-31-rust-rewrite-design.md](superpowers/specs/2026-12-31-rust-rewrite-design.md)。
+
+C++ 后端位于 `apps/backend-cpp`，定义并验证了原有命名管道协议和 HTTP 管理 API。旧 node 后端已移除。
 
 ## 组成
 

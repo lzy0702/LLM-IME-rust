@@ -1,16 +1,18 @@
-# 当前开发计划与优先级（2026-11-28）
+# 开发路线图与当前状态（2026-12-31）
 
-用户重启完成（语言栏 DLL 补丁 + 新提示词后端已生效）。
+全量 Rust 重写一期与二期核心功能已合入 `main` 并完成纯 `LIM2` 切流；旧 C++ 实现（`apps/ime`、`apps/backend-cpp`）保留在仓库中作为行为对照参考。
 
-## 优先级
-1. **先解决 #3：混合输入排序让模型决定同音词**（不在/不再）。现状词典整句 0.99 > 模型 0.9，且多段混合只出词典整句、模型不参与；模型自身倾向「不在」但进不了首选。需改排序/让多段跑模型分支，同时防 0.3B 整句偏词（fanye→饭也）。
-2. **标点符号问题**（推进 1/2 前必须解决）：
-   - **全角/半角开关**：中文模式下数字后逗号自动变半角不合理。习惯上中英混排一律全角标点；半角 `.` 仅用于小数点；特定需求可全半角。提供全角/半角开关。
-   - **标点输入方式**：要么直接输入，要么允许数字键选词。
-   - **选词残留 bug**：`quanjiaobiaodianfuhao` 选「标点符号」后得到「标点符号」+ 剩余 `fuhao`——consumedkeys 与词实际音节跨度不符。
-3. **再推进 #1：自研前端 M1+**（见 ime-frontend.md 路线图）。
-4. **#2：后端推理优化**（KV 量化/线程/flash/提示词去重/减少每键评估，见 generation-pipeline.md）。
+## 已完成里程碑
 
-## 状态
-- #3 与标点问题：进行中（并行 agent）。
-- #1/#2：待 #3 与标点完成后推进。
+- **一期（Windows 原生 Rust TSF 前端）**：完成 `crates/llm-ime-proto`、`crates/llm-ime-fe-core`、`crates/llm-ime-win` 与 `apps/ime-rs`（`LlmIme.dll`），覆盖 TSF/COM 14 接口、Direct2D/DirectWrite 候选窗、UILess/UIA、符号与 `u`/`v` 特殊输入、Electron/Chromium 输入焦点跟随，以及 `LlmIme.def` 仅导出 4 个 COM 函数的 `global_asm!` `DllMain` 转发修复。
+- **二期（Rust 后端 + Option A + 纯 `LIM2` 切流）**：完成 `crates/llm-ime-be-core`、`crates/llm-ime-llama` 与 `apps/backend-rs`（`llm_ime_backend.exe`）；采用 `llama.cpp` Option A（`CPU` / `Vulkan` iGPU / `CUDA` dGPU），物理移除临时 `legacy-cpp-wire` / `legacy-cpp-backend` 兼容层，全双工纯 `LIM2` 管道支持带内 `CancelGeneration` 与 `SettingsChanged` 推送；完整移植 17+ Axum HTTP 管理路由与安全守卫。
+- **Mode D 前缀树重排与多槽焦点上下文**：统一 KV 池（`0..S-1` 常驻窗口/焦点槽位 + `S..31` 瞬态树分支），`contextSize`（1024–8192，默认 4096）与 `contextSlots`（1–8，默认 4）已在 Web 管理页 `/admin` 全部放开编辑（重启生效）。
+- **三层零侵入基准评测套件**：完成 [scripts/bench/RUNBOOK.md](../scripts/bench/RUNBOOK.md) 对应的端到端键击延迟、持久管道延迟与分域能耗评测脚本及自测。
+- **Apple Silicon macOS 验证分支（`feat/macos-arm64`）**：已完成 InputMethodKit + Metal（`DL=OFF` 内嵌着色器）+ UDS `LIM2` + 零 TCC 权限多槽焦点上下文实现，`macos-15` CI 门禁与产包已通过。
+
+## 后续计划
+
+1. **macOS 实机冒烟与合并**：在真实 Apple Silicon Mac 上完成 `feat/macos-arm64` 安装、多窗口切换、Metal 推理及管理页重启冒烟验证，确认通过后合入 `main`。
+2. **本机端到端延迟与能耗基准**：在 Windows（CPU / Vulkan / CUDA）及 Apple Silicon Mac（Metal）上按 [scripts/bench/RUNBOOK.md](../scripts/bench/RUNBOOK.md) 实测 `P50/P95/P99` 延迟与 `mJ/key`。
+3. **Windows CI 权限测试修复**：排查并修复 `windows-latest` Runner 上 `legacy_test_sddl_round_trips_on_temp_pipe` 返回 `E_ACCESSDENIED (0x80070005)` 的测试环境权限问题。
+4. **分发体验与模型评估**：持续评估更大/更优的小尺寸 GGUF 模型与多架构正式签名/公证流程。
